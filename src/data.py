@@ -1,15 +1,36 @@
 """Load complete tabular inputs and require explicit schema decisions."""
 
 import csv
+import math
+from collections.abc import Mapping
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import pandas as pd
 
 
 @dataclass(frozen=True)
+class InputMetadata:
+    """Describe source kind, row count, columns and optional CSV delimiter."""
+
+    source_kind: str
+    row_count: int
+    columns: tuple[str, ...]
+    delimiter: str | None = None
+
+
+@dataclass(frozen=True)
+class LoadedData:
+    """Pair a copied input frame with metadata that excludes record values and paths."""
+
+    frame: pd.DataFrame
+    metadata: InputMetadata
+
+
+@dataclass(frozen=True)
 class ColumnSchema:
-    """Describe one column's dtype, statistical interpretation, roles and units."""
+    """Describe one explicitly confirmed column's dtype, type, roles and units."""
 
     name: str
     technical_dtype: str
@@ -19,11 +40,21 @@ class ColumnSchema:
 
 
 @dataclass(frozen=True)
+class ColumnProposal:
+    """Describe nonbinding type alternatives and suggested roles for one column."""
+
+    name: str
+    technical_dtype: str
+    suggested_statistical_types: tuple[str, ...]
+    suggested_roles: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class SchemaProposal:
-    """Expose the row count, unconfirmed columns and warnings for review."""
+    """Expose row count, reviewable column suggestions and warnings."""
 
     row_count: int
-    columns: tuple[ColumnSchema, ...]
+    columns: tuple[ColumnProposal, ...]
     warnings: tuple[str, ...]
 
 
@@ -35,34 +66,55 @@ class ConfirmedData:
     columns: tuple[ColumnSchema, ...]
 
 
-def load_dataframe(
-    frame: pd.DataFrame, missing_values: tuple[str, ...]
+def validate_dataframe(
+    frame: pd.DataFrame,
+    missing_values: Mapping[str, tuple[str | int | float | bool, ...]],
 ) -> pd.DataFrame:
-    """Validate and copy a nonempty frame, rejecting nulls and declared missing tokens.
+    """Validate a complete frame against typed, per-column missing tokens and copy it.
 
-    missing_values contains exact string tokens chosen by the caller, not implicit
-    defaults. Return a deep copy with all rows and columns, unchanged. Raise
-    ValueError for invalid inputs or missing cells and TypeError for non-frames.
-    Missing counts use 1-based column positions without disclosing cell values.
-    No files are read or written.
+    missing_values maps column names to explicit tuples of string, integer, float
+    or boolean tokens; comparisons require matching Python scalar types, without
+    numeric/string or boolean/integer coercion. Nulls are always rejected. Return
+    all rows and columns unchanged. Reject invalid schemas and missing cells with
+    ValueError and non-frames with TypeError. Report 1-based column positions and
+    counts without record values. Read and write no files.
     """
     if not isinstance(frame, pd.DataFrame):
         raise TypeError("Input must be a DataFrame")
-    if not isinstance(missing_values, tuple) or any(
-        not isinstance(value, str) for value in missing_values
-    ):
-        raise ValueError("Missing-value tokens must be a tuple of strings")
     if frame.shape[0] == 0 or frame.shape[1] == 0:
         raise ValueError("Input must contain rows and columns")
     if not frame.columns.is_unique or any(
         not isinstance(name, str) or not name for name in frame.columns
     ):
         raise ValueError("Column names must be nonempty, unique strings")
+    if not isinstance(missing_values, Mapping):
+        raise TypeError("Missing-value tokens must be a per-column mapping")
+    if any(
+        not isinstance(name, str) or name not in frame.columns
+        for name in missing_values
+    ):
+        raise ValueError("Missing-value declarations must name input columns")
+    for tokens in missing_values.values():
+        if not isinstance(tokens, tuple) or any(
+            type(token) not in (str, int, float, bool)
+            or (type(token) is float and not math.isfinite(token))
+            for token in tokens
+        ):
+            raise ValueError(
+                "Missing-value declarations must contain finite scalar tokens"
+            )
     missing_counts = []
     for position in range(frame.shape[1]):
         column = frame.iloc[:, position]
-        missing = column.isna() | column.isin(missing_values)
-        count = int(missing.sum())
+        tokens = missing_values.get(frame.columns[position], ())
+        missing = column.isna().tolist()
+        values = column.tolist()
+        count = sum(
+            1
+            for value, is_null in zip(values, missing, strict=True)
+            if is_null
+            or any(type(value) is type(token) and value == token for token in tokens)
+        )
         if count:
             missing_counts.append(f"{position + 1}: {count}")
     if missing_counts:
@@ -72,19 +124,34 @@ def load_dataframe(
     return frame.copy(deep=True)
 
 
+def load_dataframe(
+    frame: pd.DataFrame,
+    missing_values: Mapping[str, tuple[str | int | float | bool, ...]],
+) -> LoadedData:
+    """Validate and copy frame with explicit missing tokens, returning input metadata.
+
+    missing_values maps columns to exact typed tokens. The result preserves every
+    row and column and identifies the source as a DataFrame without saving values.
+    Validation raises ValueError or TypeError. No files are read or written.
+    """
+    checked = validate_dataframe(frame, missing_values)
+    metadata = InputMetadata("dataframe", len(checked), tuple(checked.columns))
+    return LoadedData(checked, metadata)
+
+
 def load_csv(
     path: Path,
     delimiter: str,
     required_columns: tuple[str, ...],
-    missing_values: tuple[str, ...],
-) -> pd.DataFrame:
-    """Read UTF-8 CSV as strings, preserving codes, then validate required columns.
+    missing_values: Mapping[str, tuple[str | int | float | bool, ...]],
+) -> LoadedData:
+    """Read UTF-8 CSV as strings and return all rows with source metadata.
 
     path is an input file; delimiter is one explicit character. required_columns
-    are names expected in the header, used to detect a wrong delimiter without
-    rejecting valid single-column files. missing_values declares exact tokens.
-    Return all rows and columns as a new frame. Reject duplicate headers, malformed
-    rows, absent required columns, missing cells and unreadable files with ValueError.
+    identifies expected header fields without rejecting single-column files.
+    missing_values declares exact typed tokens per column. Preserve labels and
+    codes, rejecting duplicate headers, malformed rows, missing fields or records
+    and unreadable files with ValueError. No path or record values enter metadata.
     """
     if not isinstance(delimiter, str) or len(delimiter) != 1 or delimiter in "\r\n\0":
         raise ValueError("CSV delimiter must be one non-newline character")
@@ -115,50 +182,118 @@ def load_csv(
     if any(len(row) != len(header) for row in rows[1:]):
         raise ValueError("CSV rows must have the same width as the header")
     frame = pd.DataFrame(rows[1:], columns=header, dtype="string")
-    return load_dataframe(frame, missing_values)
+    checked = validate_dataframe(frame, missing_values)
+    return LoadedData(
+        checked, InputMetadata("csv", len(checked), tuple(header), delimiter)
+    )
+
+
+def convert_numeric_columns(
+    frame: pd.DataFrame,
+    columns: tuple[str, ...],
+    missing_values: Mapping[str, tuple[str | int | float | bool, ...]],
+) -> pd.DataFrame:
+    """Return a copy with explicitly selected columns converted to float64.
+
+    columns contains unique names in a complete frame. Other columns and all
+    rows are preserved. IEEE 754 binary64 values may approximate decimal inputs
+    such as 0.1 and round integers above 2**53; callers explicitly choose this
+    conversion. Reject nonnumeric, nonfinite and nonzero-underflow values without
+    exposing them. missing_values maps column names to exact typed tokens checked
+    before and after conversion. Selected columns accept only string or float
+    missing tokens because float64 results do not match integer or boolean tokens.
+    Return a new frame; write no files.
+    """
+    checked = validate_dataframe(frame, missing_values)
+    if (
+        not isinstance(columns, tuple)
+        or not columns
+        or any(
+            not isinstance(name, str) or name not in checked.columns for name in columns
+        )
+        or len(set(columns)) != len(columns)
+    ):
+        raise ValueError("Numeric columns must be unique existing names")
+    for name in columns:
+        if any(type(token) in (int, bool) for token in missing_values.get(name, ())):
+            raise ValueError(
+                "Numeric conversion requires float or string missing tokens"
+            )
+        converted_values = []
+        try:
+            for value in checked[name].tolist():
+                if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+                    raise TypeError("Unsupported numeric value")
+                decimal_value = Decimal(str(value))
+                number = float(value)
+                if not decimal_value.is_finite() or not math.isfinite(number):
+                    raise ValueError("Nonfinite numeric value")
+                if decimal_value != 0 and number == 0:
+                    raise ValueError("Numeric underflow")
+                converted_values.append(number)
+        except (ValueError, TypeError, OverflowError, InvalidOperation):
+            raise ValueError(
+                "Numeric conversion requires finite numeric values"
+            ) from None
+        checked[name] = pd.Series(
+            converted_values, index=checked.index, dtype="float64"
+        )
+    return validate_dataframe(checked, missing_values)
 
 
 def propose_schema(
-    frame: pd.DataFrame, missing_values: tuple[str, ...]
+    frame: pd.DataFrame,
+    missing_values: Mapping[str, tuple[str | int | float | bool, ...]],
 ) -> SchemaProposal:
-    """Return column dtypes and unconfirmed statistical types and roles for review.
+    """Return nonbinding statistical type alternatives and feature role suggestions.
 
-    frame is a complete table and missing_values lists exact missing tokens.
-    Values are not interpreted as numeric codes or identifiers. The returned
-    proposal contains metadata only and a warning, not
-    inferred feature roles. Raise ValueError if frame is invalid or contains nulls.
+    frame is a complete table and missing_values specifies exact column tokens.
+    Dtypes only guide ordering: numeric dtypes can still contain categorical codes,
+    and string dtypes can contain numeric text. Identifier and sensitive roles
+    cannot be inferred. Proposals are separate from confirmed ColumnSchema objects.
+    Raise ValueError or TypeError for invalid inputs; do not modify the frame.
     """
-    checked = load_dataframe(frame, missing_values=missing_values)
+    checked = validate_dataframe(frame, missing_values)
     columns = tuple(
-        ColumnSchema(str(name), str(checked[name].dtype), "unconfirmed", ())
+        ColumnProposal(
+            str(name),
+            str(checked[name].dtype),
+            ("numeric", "categorical")
+            if pd.api.types.is_numeric_dtype(checked[name])
+            else ("categorical", "numeric"),
+            ("feature",),
+        )
         for name in checked.columns
     )
     return SchemaProposal(
-        row_count=len(checked),
-        columns=columns,
-        warnings=("Statistical types and roles require explicit confirmation.",),
+        len(checked),
+        columns,
+        (
+            (
+                "Suggestions are unconfirmed; numeric dtypes may be categorical codes. "
+                "Review each type and all roles, including identifiers and sensitive fields."
+            ),
+        ),
     )
 
 
 def confirm_schema(
     frame: pd.DataFrame,
     columns: tuple[ColumnSchema, ...],
-    missing_values: tuple[str, ...],
+    missing_values: Mapping[str, tuple[str | int | float | bool, ...]],
     *,
     unweighted: bool = False,
 ) -> ConfirmedData:
-    """Validate explicit columns and return a copy containing only feature columns.
+    """Validate explicit schema choices and return a copied feature-only table.
 
-    columns must cover the input in order, match technical dtypes, specify numeric
-    or categorical statistical types and at least one known role per column. Direct
-    identifiers and excluded columns cannot be features; compatible roles may be
-    combined. missing_values lists exact missing tokens. Set unweighted=True to
-    explicitly acknowledge an unweighted scope when weight columns are present.
-    Numeric types require numeric data without implicit conversion.
-    Raise ValueError on incomplete, contradictory or incompatible confirmation and
-    TypeError for invalid input types.
+    columns covers the frame in order with matching technical dtypes, confirmed
+    numeric or categorical types, and known roles. Identifiers and excluded fields
+    cannot be features. missing_values specifies exact typed tokens per column.
+    unweighted=True acknowledges unweighted analysis when weights are present.
+    Numeric types require numeric dtypes without implicit conversion. Reject
+    incomplete, contradictory or incompatible inputs with ValueError or TypeError.
     """
-    checked = load_dataframe(frame, missing_values=missing_values)
+    checked = validate_dataframe(frame, missing_values)
     if not isinstance(unweighted, bool):
         raise TypeError("Unweighted scope must be a boolean")
     if not isinstance(columns, tuple) or len(columns) != len(checked.columns):
