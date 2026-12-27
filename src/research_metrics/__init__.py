@@ -2,5 +2,6 @@
 
 from .divergence import kl_divergence
 from .frequencies import aligned_frequencies
+from .jensen_shannon import jensen_shannon
 
-__all__ = ["aligned_frequencies", "kl_divergence"]
+__all__ = ["aligned_frequencies", "jensen_shannon", "kl_divergence"]
