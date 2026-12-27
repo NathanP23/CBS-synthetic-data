@@ -3,6 +3,7 @@
 from decimal import Decimal
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 from cbs_synth.data import (
@@ -301,7 +302,9 @@ def test_typed_missing_tokens_apply_only_to_the_declared_column() -> None:
         load_dataframe(frame, missing_values={"a": (-9,)})
     assert "2: 1" not in str(raised.value)
     assert "3: 1" not in str(raised.value)
-    result = load_dataframe(frame, missing_values={"c": (-9,)})
+    with pytest.raises(ValueError, match="incompatible"):
+        load_dataframe(frame, missing_values={"c": (-9,)})
+    result = load_dataframe(frame, missing_values={"c": ("other",)})
     assert result.frame["c"].tolist() == ["-9", "ok"]
 
 
@@ -326,10 +329,10 @@ def test_missing_tokens_keep_numeric_types_distinct() -> None:
     frame = pd.DataFrame(
         {"integer": [1], "floating": [1.0], "boolean": [True], "text": ["1"]}
     )
-    result = load_dataframe(
-        frame, {"integer": (1.0,), "floating": (1,), "boolean": (1,), "text": (1,)}
-    )
-    assert result.frame.equals(frame)
+    with pytest.raises(ValueError, match="incompatible"):
+        load_dataframe(
+            frame, {"integer": (1.0,), "floating": (1,), "boolean": (1,), "text": (1,)}
+        )
     with pytest.raises(ValueError, match="2: 1"):
         load_dataframe(frame, {"floating": (1.0,)})
 
@@ -372,8 +375,9 @@ def test_numeric_conversion_rechecks_typed_missing_tokens_after_conversion() -> 
     import cbs_synth.data as input_data
 
     frame = pd.DataFrame({"grade": ["-9", "2"]}, dtype="string")
+    converted = input_data.convert_numeric_columns(frame, ("grade",), {})
     with pytest.raises(ValueError, match="1: 1"):
-        input_data.convert_numeric_columns(frame, ("grade",), {"grade": (-9.0,)})
+        input_data.validate_dataframe(converted, {"grade": (-9.0,)})
 
 
 def test_numeric_conversion_rejects_boolean_values_and_invalid_column_choices() -> None:
@@ -393,7 +397,7 @@ def test_float_conversion_rejects_incompatible_typed_missing_marker() -> None:
     import cbs_synth.data as input_data
 
     frame = pd.DataFrame({"grade": ["-9"]}, dtype="string")
-    with pytest.raises(ValueError, match="float or string"):
+    with pytest.raises(ValueError, match="incompatible"):
         input_data.convert_numeric_columns(frame, ("grade",), {"grade": (-9,)})
 
 
@@ -405,3 +409,83 @@ def test_pytest_imports_current_worktree_source() -> None:
         Path(input_data.__file__).resolve()
         == Path(__file__).resolve().parents[1] / "src" / "data.py"
     )
+
+
+@pytest.mark.parametrize(
+    "value,marker",
+    [(np.int64(-9), -9), (np.float64(-9), -9.0), (np.bool_(True), True)],
+)
+def test_numpy_scalar_matches_same_type_missing_marker(
+    value: object, marker: str | float | bool
+) -> None:
+    """Reject an object-dtype NumPy scalar declared missing using the equivalent Python type."""
+    frame = pd.DataFrame({"a": pd.Series([value], dtype=object)})
+    with pytest.raises(ValueError, match="1: 1"):
+        load_dataframe(frame, {"a": (marker,)})
+
+
+@pytest.mark.parametrize(
+    "value,marker",
+    [
+        (np.int64(1), True),
+        (np.bool_(True), 1),
+        (np.float64(1), 1),
+        (np.int64(1), 1.0),
+        (np.str_("-9"), -9),
+    ],
+)
+def test_numpy_scalar_does_not_match_different_type_missing_marker(
+    value: object, marker: str | float | bool
+) -> None:
+    """Keep scalar type distinctions instead of coercing unrelated missing tokens."""
+    frame = pd.DataFrame({"a": pd.Series([value], dtype=object)})
+    with pytest.raises(ValueError, match="incompatible"):
+        load_dataframe(frame, {"a": (marker,)})
+
+
+def test_incompatible_missing_token_type_is_rejected_without_disclosing_values() -> (
+    None
+):
+    """Reject numeric tokens for text columns instead of silently missing matches."""
+    frame = pd.DataFrame({"code": ["-9", "001"]}, dtype="string")
+    with pytest.raises(ValueError, match="incompatible") as raised:
+        load_dataframe(frame, {"code": (-9.0,)})
+    assert "-9" not in str(raised.value)
+    assert "001" not in str(raised.value)
+
+
+def test_same_type_missing_token_may_be_absent() -> None:
+    """Allow a compatible sentinel that simply is not present in the sample."""
+    frame = pd.DataFrame({"code": ["001", "002"]}, dtype="string")
+    assert load_dataframe(frame, {"code": ("-9",)}).frame.equals(frame)
+
+
+def test_mixed_type_column_matches_each_declared_type_separately() -> None:
+    """Check only a same-type token matches in a mixed object column."""
+    frame = pd.DataFrame({"code": pd.Series(["-9", -9, 2.0, True], dtype=object)})
+    with pytest.raises(ValueError, match="1: 1"):
+        load_dataframe(frame, {"code": (-9,)})
+    assert load_dataframe(frame, {"code": (False,)}).frame.equals(frame)
+
+
+def test_conversion_checks_source_markers_and_leaves_float_marker_confirmation_explicit() -> (
+    None
+):
+    """Apply source text markers before conversion; validate float markers separately."""
+    import cbs_synth.data as input_data
+
+    frame = pd.DataFrame({"grade": ["-9", "2"]}, dtype="string")
+    with pytest.raises(ValueError, match="1: 1"):
+        input_data.convert_numeric_columns(frame, ("grade",), {"grade": ("-9",)})
+    converted = input_data.convert_numeric_columns(
+        frame, ("grade",), {"grade": ("missing",)}
+    )
+    with pytest.raises(ValueError, match="1: 1"):
+        input_data.validate_dataframe(converted, {"grade": (-9.0,)})
+
+
+def test_unsupported_scalar_type_does_not_match_declared_marker() -> None:
+    """Reject a text marker for a timestamp rather than coercing its value. No return value."""
+    frame = pd.DataFrame({"when": [pd.Timestamp("2020-01-01")]})
+    with pytest.raises(ValueError, match="incompatible"):
+        load_dataframe(frame, {"when": ("2020-01-01",)})

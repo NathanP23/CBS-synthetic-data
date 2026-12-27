@@ -66,6 +66,23 @@ class ConfirmedData:
     columns: tuple[ColumnSchema, ...]
 
 
+def scalar_kind(value: object) -> str | None:
+    """Classify scalar value into bool, int, float or text without coercing it.
+
+    Supports corresponding NumPy scalar types through pandas' scalar predicates.
+    Return the family name or None for unsupported inputs; perform no I/O.
+    """
+    if pd.api.types.is_bool(value):
+        return "bool"
+    if pd.api.types.is_integer(value):
+        return "int"
+    if pd.api.types.is_float(value):
+        return "float"
+    if isinstance(value, str):
+        return "str"
+    return None
+
+
 def validate_dataframe(
     frame: pd.DataFrame,
     missing_values: Mapping[str, tuple[str | int | float | bool, ...]],
@@ -73,8 +90,10 @@ def validate_dataframe(
     """Validate a complete frame against typed, per-column missing tokens and copy it.
 
     missing_values maps column names to explicit tuples of string, integer, float
-    or boolean tokens; comparisons require matching Python scalar types, without
-    numeric/string or boolean/integer coercion. Nulls are always rejected. Return
+    or boolean tokens; comparisons require matching scalar families, without
+    numeric/string or boolean/integer coercion. Corresponding NumPy and Python
+    scalars share a family. Reject token families absent from the column while
+    allowing a compatible token value that does not occur. Nulls are rejected. Return
     all rows and columns unchanged. Reject invalid schemas and missing cells with
     ValueError and non-frames with TypeError. Report 1-based column positions and
     counts without record values. Read and write no files.
@@ -104,22 +123,38 @@ def validate_dataframe(
                 "Missing-value declarations must contain finite scalar tokens"
             )
     missing_counts = []
+    incompatible_positions = []
     for position in range(frame.shape[1]):
         column = frame.iloc[:, position]
         tokens = missing_values.get(frame.columns[position], ())
         missing = column.isna().tolist()
         values = column.tolist()
+        kinds = {
+            scalar_kind(value)
+            for value, is_null in zip(values, missing, strict=True)
+            if not is_null
+        }
+        if any(scalar_kind(token) not in kinds for token in tokens):
+            incompatible_positions.append(str(position + 1))
         count = sum(
             1
             for value, is_null in zip(values, missing, strict=True)
             if is_null
-            or any(type(value) is type(token) and value == token for token in tokens)
+            or any(
+                scalar_kind(value) == scalar_kind(token) and value == token
+                for token in tokens
+            )
         )
         if count:
             missing_counts.append(f"{position + 1}: {count}")
     if missing_counts:
         raise ValueError(
             "Missing values by column position: " + ", ".join(missing_counts)
+        )
+    if incompatible_positions:
+        raise ValueError(
+            "Missing-value token type incompatible with column positions: "
+            + ", ".join(incompatible_positions)
         )
     return frame.copy(deep=True)
 
@@ -199,10 +234,10 @@ def convert_numeric_columns(
     rows are preserved. IEEE 754 binary64 values may approximate decimal inputs
     such as 0.1 and round integers above 2**53; callers explicitly choose this
     conversion. Reject nonnumeric, nonfinite and nonzero-underflow values without
-    exposing them. missing_values maps column names to exact typed tokens checked
-    before and after conversion. Selected columns accept only string or float
-    missing tokens because float64 results do not match integer or boolean tokens.
-    Return a new frame; write no files.
+    exposing them. missing_values maps column names to typed source tokens checked
+    before conversion. For converted columns, source tokens are not applied to
+    float64 values; the caller must explicitly validate float tokens afterward.
+    Unselected columns retain their declared tokens. Return a new frame; write no files.
     """
     checked = validate_dataframe(frame, missing_values)
     if (
@@ -215,14 +250,10 @@ def convert_numeric_columns(
     ):
         raise ValueError("Numeric columns must be unique existing names")
     for name in columns:
-        if any(type(token) in (int, bool) for token in missing_values.get(name, ())):
-            raise ValueError(
-                "Numeric conversion requires float or string missing tokens"
-            )
         converted_values = []
         try:
             for value in checked[name].tolist():
-                if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+                if scalar_kind(value) not in {"str", "int", "float"}:
                     raise TypeError("Unsupported numeric value")
                 decimal_value = Decimal(str(value))
                 number = float(value)
@@ -238,7 +269,10 @@ def convert_numeric_columns(
         checked[name] = pd.Series(
             converted_values, index=checked.index, dtype="float64"
         )
-    return validate_dataframe(checked, missing_values)
+    remaining_tokens = {
+        name: tokens for name, tokens in missing_values.items() if name not in columns
+    }
+    return validate_dataframe(checked, remaining_tokens)
 
 
 def propose_schema(
