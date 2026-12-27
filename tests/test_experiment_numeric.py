@@ -15,6 +15,8 @@ from cbs_synth.experiment import (
     run_experiment,
     validate_config,
 )
+from cbs_synth.preprocessing import EqualWidthBinner
+from pandas.testing import assert_frame_equal
 
 
 def test_numeric_experiment_saves_original_values_and_grouping(
@@ -143,3 +145,64 @@ def test_numeric_with_excluded_source_missing_marker(
     result = run_experiment(config, schema, {"note": ("NA",)})
     assert list(result.source_data.columns) == ["score"]
     assert list(result.synthetic_data.columns) == ["score"]
+
+
+def test_multiple_numeric_columns_replay_and_grouped_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Replay two numeric groupings and independently count grouped row matches."""
+    monkeypatch.setattr(
+        "cbs_synth.experiment.project_directory", partial(Path, tmp_path)
+    )
+    source = tmp_path / "input.csv"
+    source.write_text(
+        "score;constant;group\n0;7;a\n2;7;a\n4;7;b\n6;7;b\n",
+        encoding="utf-8",
+    )
+    columns = (
+        ColumnSchema("score", "float64", "numeric", ("feature",)),
+        ColumnSchema("constant", "float64", "numeric", ("feature",)),
+        ColumnSchema("group", "string", "categorical", ("feature",)),
+    )
+    config = ExperimentConfig(
+        tmp_path,
+        source,
+        ";",
+        ("score", "constant", "group"),
+        20,
+        13,
+        numeric_columns=("score", "constant"),
+        bin_count=3,
+    )
+    result = run_experiment(config, columns, {})
+    state = json.loads((result.run_directory / "binning.json").read_text())
+    assert state == {
+        "bin_count": 3,
+        "edges": {"score": [0.0, 2.0, 4.0, 6.0], "constant": [7.0, 7.0]},
+    }
+    grouped = pd.read_csv(result.run_directory / "grouped.csv", dtype="string")
+    expected = pd.DataFrame(
+        {
+            "score": ["bin_0", "bin_1", "bin_2", "bin_2"],
+            "constant": ["bin_0"] * 4,
+            "group": ["a", "a", "b", "b"],
+        },
+        dtype="string",
+    )
+    assert_frame_equal(grouped, expected)
+    assert_frame_equal(
+        EqualWidthBinner.from_state(state).transform(result.source_data), expected
+    )
+    source_rows = set(expected.itertuples(index=False, name=None))
+    expected_matches = sum(
+        row in source_rows
+        for row in result.synthetic_data.itertuples(index=False, name=None)
+    )
+    metrics = json.loads((result.run_directory / "metrics.json").read_text())
+    assert metrics == {
+        "matching_rows": expected_matches,
+        "synthetic_rows": 20,
+        "source_rows": 4,
+        "comparison_basis": "grouped categories",
+    }
+    assert result.matches.matching_rows == expected_matches
