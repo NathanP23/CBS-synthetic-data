@@ -1,6 +1,7 @@
-"""Fit finite discrete Chow–Liu trees without sampling or smoothing."""
+"""Fit and sample finite discrete Chow–Liu trees without smoothing."""
 
 import math
+import random
 from collections import Counter
 from typing import cast
 
@@ -62,6 +63,7 @@ class ChowLiuModel:
     def __init__(self) -> None:
         """Initialize an unfitted model; take no inputs and return no value."""
         self.root: str
+        self.feature_dtypes: pd.Series
         self.edges: tuple[tuple[str, str], ...]
         self.mutual_information: pd.DataFrame
         self.root_probabilities: pd.Series
@@ -154,8 +156,52 @@ class ChowLiuModel:
                 dtype="float64",
             )
         self.root = root
+        self.feature_dtypes = frame.dtypes.copy()
         self.edges = tuple(edges)
         self.mutual_information = weights
         self.root_probabilities = root_probabilities
         self.conditional_probabilities = conditionals
         return self
+
+    def sample(self, row_count: int, *, seed: int) -> pd.DataFrame:
+        """Generate row_count records using an explicit research seed and fitted tree.
+
+        Draw the root from its empirical marginal and each child conditional on
+        its sampled parent, using a local Python random.Random instance. Preserve
+        feature order, observed domains and dtypes. A zero count returns an empty
+        table. Reject negative or non-integer counts, invalid seeds and unfitted
+        models. No files or global random state are modified; exact replay is
+        expected only with the same environment and fitted model.
+        """
+        if not hasattr(self, "root"):
+            raise RuntimeError("Fit the model before sampling")
+        if (
+            isinstance(row_count, bool)
+            or not isinstance(row_count, int)
+            or row_count < 0
+        ):
+            raise ValueError("Row count must be a nonnegative integer")
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise TypeError("Sampling seed must be an integer")
+        generator = random.Random(seed)
+        samples = {
+            self.root: generator.choices(
+                self.root_probabilities.index.tolist(),
+                weights=self.root_probabilities.tolist(),
+                k=row_count,
+            )
+        }
+        for parent, child in self.edges:
+            table = self.conditional_probabilities[child]
+            values = []
+            for parent_value in samples[parent]:
+                probabilities = table.loc[parent_value]
+                values.append(
+                    generator.choices(
+                        table.columns.tolist(), weights=probabilities.tolist(), k=1
+                    )[0]
+                )
+            samples[child] = values
+        return pd.DataFrame(samples, columns=self.feature_dtypes.index).astype(
+            self.feature_dtypes.to_dict()
+        )

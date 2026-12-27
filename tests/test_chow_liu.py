@@ -176,3 +176,75 @@ def test_pair_uses_row_order_not_index_labels() -> None:
     first = pd.Series(["a", "a", "b", "b"], index=[4, 3, 2, 1])
     second = pd.Series(["x", "x", "y", "y"], index=[8, 7, 6, 5])
     assert discrete_mutual_information(first, second) == pytest.approx(math.log(2))
+
+
+def test_sampling_replays_seed_and_respects_domains() -> None:
+    """Replay a research seed and preserve requested columns, values and dtypes; no return value."""
+    frame = pd.DataFrame(
+        {"code": [1, 1, 2, 2], "label": pd.Series(["a", "a", "b", "b"], dtype="string")}
+    )
+    model = ChowLiuModel().fit(make_confirmed_data(frame))
+    first = model.sample(100, seed=24)
+    second = model.sample(100, seed=24)
+    assert_frame_equal(first, second)
+    assert first.shape == (100, 2)
+    assert first.columns.tolist() == frame.columns.tolist()
+    assert first.dtypes.tolist() == frame.dtypes.tolist()
+    assert set(first["code"]).issubset({1, 2})
+    assert set(first["label"]).issubset({"a", "b"})
+    assert all(
+        (code == 1 and label == "a") or (code == 2 and label == "b")
+        for code, label in zip(first["code"], first["label"], strict=True)
+    )
+
+
+def test_sampling_zero_rows_and_single_category() -> None:
+    """Generate empty and single-category samples with the confirmed dtype; no return value."""
+    frame = pd.DataFrame({"category": pd.Series(["x", "x"], dtype="string")})
+    model = ChowLiuModel().fit(make_confirmed_data(frame))
+    empty = model.sample(0, seed=5)
+    assert empty.shape == (0, 1)
+    assert empty.dtypes.tolist() == frame.dtypes.tolist()
+    assert model.sample(4, seed=5)["category"].tolist() == ["x"] * 4
+
+
+@pytest.mark.parametrize(
+    "count,seed", [(-1, 1), (1.5, 1), (True, 1), (1, True), (1, None)]
+)
+def test_sampling_rejects_invalid_count_and_seed(count: object, seed: object) -> None:
+    """Reject invalid sample counts and missing or ambiguous seeds; no return value."""
+    model = ChowLiuModel().fit(make_confirmed_data(pd.DataFrame({"a": ["x"]})))
+    with pytest.raises((TypeError, ValueError)):
+        model.sample(count, seed=seed)  # type: ignore[arg-type]
+
+
+def test_sampling_requires_fit() -> None:
+    """Reject sampling before the tree has been fitted; no return value."""
+    with pytest.raises(RuntimeError, match="Fit"):
+        ChowLiuModel().sample(1, seed=1)
+
+
+def test_sampling_nonroot_parent_preserves_known_relation() -> None:
+    """Draw through a nonroot parent and preserve a deterministic relation; no return value."""
+    frame = pd.DataFrame(
+        {
+            "x": ["0"] * 4 + ["1"] * 4,
+            "y": ["0", "0", "0", "1", "1", "1", "1", "0"],
+            "z": ["0", "0", "0", "1", "1", "1", "1", "0"],
+        }
+    )
+    model = ChowLiuModel().fit(make_confirmed_data(frame))
+    sample = model.sample(100, seed=13)
+    assert sample["y"].equals(sample["z"])
+
+
+def test_sampling_boolean_categories() -> None:
+    """Sample boolean parent labels without confusing them with a mask; no return value."""
+    frame = pd.DataFrame(
+        {"flag": [True, True, False, False], "label": ["a", "a", "b", "b"]}
+    )
+    sample = ChowLiuModel().fit(make_confirmed_data(frame)).sample(40, seed=4)
+    assert all(
+        (flag and label == "a") or (not flag and label == "b")
+        for flag, label in zip(sample["flag"], sample["label"], strict=True)
+    )
