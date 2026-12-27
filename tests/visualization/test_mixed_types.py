@@ -1,7 +1,9 @@
 """Regression checks for typed categories in visual comparisons."""
 
 import pandas as pd
+import pytest
 from cbs_synth.visualization import plot_distribution_comparison
+from matplotlib.patches import Rectangle
 
 
 def test_distinct_scalar_families_are_not_conflated() -> None:
@@ -11,3 +13,8 @@ def test_distinct_scalar_families_are_not_conflated() -> None:
     figure = plot_distribution_comparison(real, generated, column_label="value")
     labels = [tick.get_text() for tick in figure.axes[0].get_xticklabels()]
     assert len(labels) == len(set(labels)) == 3
+    bars = figure.axes[0].patches
+    assert all(isinstance(bar, Rectangle) for bar in bars)
+    assert [
+        bar.get_height() for bar in bars if isinstance(bar, Rectangle)
+    ] == pytest.approx([1 / 3] * 6)
