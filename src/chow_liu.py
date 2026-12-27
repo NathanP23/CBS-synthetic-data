@@ -3,7 +3,7 @@
 import math
 import random
 from collections import Counter
-from typing import cast
+from typing import Any, cast
 
 import pandas as pd
 from cbs_synth.data import ConfirmedData, scalar_kind, validate_dataframe
@@ -50,6 +50,27 @@ def discrete_mutual_information(left: pd.Series, right: pd.Series) -> float:
             "Mutual information calculation produced an invalid result"
         )
     return information
+
+
+def valid_probabilities(values: object, expected_length: int) -> bool:
+    """Check a probability vector has expected length and sums to one within 1e-12.
+
+    values must be a list of finite numeric probabilities in [0, 1]; expected_length
+    is the required number of states. The tolerance permits floating-point summation
+    error only; no smoothing or normalization is performed. Return a boolean.
+    """
+    if not isinstance(values, list) or len(values) != expected_length or not values:
+        return False
+    if any(
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+        or value > 1
+        for value in values
+    ):
+        return False
+    return abs(math.fsum(values) - 1.0) <= 1e-12
 
 
 class ChowLiuModel:
@@ -205,3 +226,199 @@ class ChowLiuModel:
         return pd.DataFrame(samples, columns=self.feature_dtypes.index).astype(
             self.feature_dtypes.to_dict()
         )
+
+    def to_state(self) -> dict[str, Any]:
+        """Return a versioned JSON-compatible fitted state without file I/O.
+
+        The state includes feature dtypes, observed categories, probabilities,
+        tree edges and pairwise information. Categorical dtype domains and order
+        are retained. Raise RuntimeError before fitting. The result may contain
+        sensitive fitted information and must be handled as an internal artifact.
+        """
+        if not hasattr(self, "root"):
+            raise RuntimeError("Fit the model before exporting state")
+        names = self.feature_dtypes.index.tolist()
+        dtype_descriptors = []
+        for dtype in self.feature_dtypes.tolist():
+            if isinstance(dtype, pd.CategoricalDtype):
+                dtype_descriptors.append(
+                    {
+                        "kind": "category",
+                        "categories": dtype.categories.tolist(),
+                        "ordered": dtype.ordered,
+                    }
+                )
+            else:
+                dtype_descriptors.append({"kind": "dtype", "name": str(dtype)})
+        states = {self.root: self.root_probabilities.index.tolist()}
+        matrices = {}
+        for parent, child in self.edges:
+            table = self.conditional_probabilities[child]
+            states[child] = table.columns.tolist()
+            matrices[child] = table.to_numpy().tolist()
+        return {
+            "format_version": 1,
+            "columns": names,
+            "dtypes": dtype_descriptors,
+            "root": self.root,
+            "edges": [list(edge) for edge in self.edges],
+            "states": states,
+            "root_probabilities": self.root_probabilities.tolist(),
+            "conditionals": matrices,
+            "mutual_information": self.mutual_information.to_numpy().tolist(),
+        }
+
+    @classmethod
+    def from_state(cls, state: object) -> "ChowLiuModel":
+        """Restore a fitted model from a validated version-1 JSON-compatible state.
+
+        state must describe one connected tree, supported dtypes and normalized
+        probability vectors; lengths and finite numerical values are checked.
+        Probability totals may differ from one by at most 1e-12 due to rounding.
+        Return a new fitted model or raise ValueError for malformed input without
+        exposing values. No file I/O, fitting or random sampling is performed.
+        """
+        try:
+            if (
+                not isinstance(state, dict)
+                or type(state.get("format_version")) is not int
+                or state["format_version"] != 1
+            ):
+                raise ValueError
+            names = state["columns"]
+            descriptors = state["dtypes"]
+            root = state["root"]
+            edges = state["edges"]
+            states = state["states"]
+            root_probabilities = state["root_probabilities"]
+            matrices = state["conditionals"]
+            information = state["mutual_information"]
+            if (
+                not isinstance(names, list)
+                or not names
+                or any(not isinstance(name, str) or not name for name in names)
+                or len(set(names)) != len(names)
+                or root != names[0]
+            ):
+                raise ValueError
+            if not isinstance(descriptors, list) or len(descriptors) != len(names):
+                raise ValueError
+            dtypes = {}
+            for name, descriptor in zip(names, descriptors, strict=True):
+                if not isinstance(descriptor, dict):
+                    raise TypeError
+                if descriptor.get("kind") == "category":
+                    if not isinstance(
+                        descriptor.get("categories"), list
+                    ) or not isinstance(descriptor.get("ordered"), bool):
+                        raise ValueError
+                    dtypes[name] = pd.CategoricalDtype(
+                        descriptor["categories"], ordered=descriptor["ordered"]
+                    )
+                elif descriptor.get("kind") == "dtype" and isinstance(
+                    descriptor.get("name"), str
+                ):
+                    dtypes[name] = pd.api.types.pandas_dtype(descriptor["name"])
+                else:
+                    raise ValueError
+            if not isinstance(states, dict) or set(states) != set(names):
+                raise ValueError
+            for name in names:
+                values = states[name]
+                if (
+                    not isinstance(values, list)
+                    or not values
+                    or len(set(values)) != len(values)
+                ):
+                    raise ValueError
+                kinds = {scalar_kind(value) for value in values}
+                if (
+                    len(kinds) != 1
+                    or None in kinds
+                    or any(
+                        isinstance(value, float) and not math.isfinite(value)
+                        for value in values
+                    )
+                ):
+                    raise ValueError
+                converted = pd.Series(values, dtype=dtypes[name]).tolist()
+                if any(
+                    scalar_kind(a) != scalar_kind(b) or a != b
+                    for a, b in zip(values, converted, strict=True)
+                ):
+                    raise ValueError
+            if not valid_probabilities(root_probabilities, len(states[root])):
+                raise ValueError
+            if (
+                not isinstance(edges, list)
+                or len(edges) != len(names) - 1
+                or not isinstance(matrices, dict)
+            ):
+                raise ValueError
+            visited = {root}
+            restored_edges = []
+            conditionals = {}
+            for edge in edges:
+                if not isinstance(edge, list) or len(edge) != 2:
+                    raise ValueError
+                parent, child = edge
+                if parent not in visited or child not in names or child in visited:
+                    raise ValueError
+                matrix = matrices[child]
+                if (
+                    not isinstance(matrix, list)
+                    or len(matrix) != len(states[parent])
+                    or any(
+                        not valid_probabilities(row, len(states[child]))
+                        for row in matrix
+                    )
+                ):
+                    raise ValueError
+                conditionals[child] = pd.DataFrame(
+                    matrix,
+                    index=pd.Index(states[parent], name=parent),
+                    columns=pd.Index(states[child], name=child),
+                    dtype="float64",
+                )
+                visited.add(child)
+                restored_edges.append((parent, child))
+            if visited != set(names) or set(matrices) != visited - {root}:
+                raise ValueError
+            if not isinstance(information, list) or len(information) != len(names):
+                raise ValueError
+            for row in information:
+                if (
+                    not isinstance(row, list)
+                    or len(row) != len(names)
+                    or any(
+                        isinstance(value, bool)
+                        or not isinstance(value, (int, float))
+                        or not math.isfinite(value)
+                        or value < 0
+                        for value in row
+                    )
+                ):
+                    raise ValueError
+            if any(
+                information[i][j] != information[j][i]
+                for i in range(len(names))
+                for j in range(len(names))
+            ):
+                raise ValueError
+            model = cls()
+            model.root = root
+            model.feature_dtypes = pd.Series(dtypes, dtype=object)
+            model.edges = tuple(restored_edges)
+            model.root_probabilities = pd.Series(
+                root_probabilities,
+                index=pd.Index(states[root], name=root),
+                name="probability",
+                dtype="float64",
+            )
+            model.conditional_probabilities = conditionals
+            model.mutual_information = pd.DataFrame(
+                information, index=names, columns=names, dtype="float64"
+            )
+            return model
+        except (KeyError, TypeError, ValueError, OverflowError, IndexError):
+            raise ValueError("Invalid fitted model state") from None

@@ -1,10 +1,15 @@
 """Known-answer checks for discrete Chow–Liu fitting without sampling."""
 
+import json
 import math
 
 import pandas as pd
 import pytest
-from cbs_synth.chow_liu import ChowLiuModel, discrete_mutual_information
+from cbs_synth.chow_liu import (
+    ChowLiuModel,
+    discrete_mutual_information,
+    valid_probabilities,
+)
 from cbs_synth.data import ColumnSchema, ConfirmedData, confirm_schema
 from pandas.testing import assert_frame_equal
 
@@ -248,3 +253,99 @@ def test_sampling_boolean_categories() -> None:
         (flag and label == "a") or (not flag and label == "b")
         for flag, label in zip(sample["flag"], sample["label"], strict=True)
     )
+
+
+def test_fitted_state_roundtrip_preserves_seeded_samples() -> None:
+    """Round-trip a fitted state through JSON and replay the same draw; no return value."""
+    frame = pd.DataFrame(
+        {"code": [1, 1, 2, 2], "label": pd.Series(["a", "a", "b", "b"], dtype="string")}
+    )
+    model = ChowLiuModel().fit(make_confirmed_data(frame))
+    state = json.loads(json.dumps(model.to_state(), allow_nan=False))
+    restored = ChowLiuModel.from_state(state)
+    assert restored.root == model.root
+    assert restored.edges == model.edges
+    assert_frame_equal(restored.mutual_information, model.mutual_information)
+    assert_frame_equal(restored.sample(100, seed=12), model.sample(100, seed=12))
+
+
+def test_fitted_state_roundtrip_preserves_categorical_dtype() -> None:
+    """Preserve category domain and order through serialized state; no return value."""
+    frame = pd.DataFrame(
+        {"a": pd.Categorical(["a", "b"], categories=["b", "a", "c"], ordered=True)}
+    )
+    model = ChowLiuModel().fit(make_confirmed_data(frame))
+    restored = ChowLiuModel.from_state(
+        json.loads(json.dumps(model.to_state(), allow_nan=False))
+    )
+    assert_frame_equal(restored.sample(10, seed=9), model.sample(10, seed=9))
+
+
+@pytest.mark.parametrize("bad_state", [None, {}, {"format_version": 99}])
+def test_fitted_state_rejects_invalid_structure(bad_state: object) -> None:
+    """Reject missing or incompatible fitted-state structures; no return value."""
+    with pytest.raises(ValueError, match="state"):
+        ChowLiuModel.from_state(bad_state)
+
+
+def test_fitted_state_rejects_invalid_probabilities() -> None:
+    """Reject an invalid saved probability instead of silently renormalizing; no return value."""
+    frame = pd.DataFrame({"a": ["x", "y"]})
+    model = ChowLiuModel().fit(make_confirmed_data(frame))
+    state = model.to_state()
+    state["root_probabilities"] = [2.0, -1.0]
+    with pytest.raises(ValueError, match="state"):
+        ChowLiuModel.from_state(state)
+
+
+@pytest.mark.parametrize(
+    "key,replacement",
+    [
+        ("columns", []),
+        ("dtypes", []),
+        ("dtypes", [None, None]),
+        ("dtypes", [{"kind": "bad"}, {"kind": "bad"}]),
+        (
+            "dtypes",
+            [
+                {"kind": "category", "categories": "bad", "ordered": True},
+                {"kind": "dtype", "name": "str"},
+            ],
+        ),
+        ("states", {}),
+        ("states", {"x": ["a", "a"], "y": ["p", "q"]}),
+        ("states", {"x": ["a", 1], "y": ["p", "q"]}),
+        ("states", {"x": [1, 2], "y": ["p", "q"]}),
+        ("edges", []),
+        ("edges", [["x"]]),
+        ("edges", [["y", "x"]]),
+        ("conditionals", {"y": [[1, 0], [0, 0]]}),
+        ("conditionals", {"y": [[1, 0], [0, 1]], "extra": []}),
+        ("mutual_information", []),
+        ("mutual_information", [[0, 1], [1, -1]]),
+        ("mutual_information", [[0, 1], [0, 0]]),
+    ],
+)
+def test_fitted_state_rejects_corrupt_fields(key: str, replacement: object) -> None:
+    """Reject malformed dtype, states, tree and matrices without disclosing values; no return value."""
+    frame = pd.DataFrame({"x": ["a", "b"], "y": ["p", "q"]})
+    state = ChowLiuModel().fit(make_confirmed_data(frame)).to_state()
+    state[key] = replacement
+    with pytest.raises(ValueError, match="Invalid fitted model state"):
+        ChowLiuModel.from_state(state)
+
+
+def test_probability_total_tolerance_and_invalid_values() -> None:
+    """Check the documented 1e-12 sum tolerance and invalid probability values; no return value."""
+    assert valid_probabilities([0.5, 0.5 + 5e-13], 2)
+    assert not valid_probabilities([0.5, 0.5 + 2e-12], 2)
+    assert not valid_probabilities([], 0)
+    assert not valid_probabilities([True], 1)
+    assert not valid_probabilities([float("nan")], 1)
+    assert not valid_probabilities([1.1], 1)
+
+
+def test_state_export_requires_fit() -> None:
+    """Reject exporting an unfitted model state; no return value."""
+    with pytest.raises(RuntimeError, match="Fit"):
+        ChowLiuModel().to_state()
