@@ -389,3 +389,36 @@ def test_exhausted_run_ids_are_reported(
     monkeypatch.setattr(Path, "mkdir", existing_run_for_test)
     with pytest.raises(OSError, match="unique"):
         reserve_run(tmp_path, tmp_path)
+
+
+def test_save_error_preserves_previous_run_and_records_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Simulate a CSV write error under tmp_path and verify recovery evidence.
+
+    Use monkeypatch to isolate the journal. Check that the earlier successful
+    run remains intact and the failure is visible without raw error text.
+    Return nothing.
+    """
+    monkeypatch.setattr(
+        "cbs_synth.experiment.project_directory", partial(Path, tmp_path)
+    )
+    source = tmp_path / "fixture.csv"
+    source.write_text("code\na\nb\n", encoding="utf-8")
+    schema = (ColumnSchema("code", "string", "categorical", ("feature",)),)
+    config = ExperimentConfig(tmp_path, source, ",", ("code",), 4, 7)
+    previous = run_experiment(config, schema, {}).run_directory
+    original = (previous / "synthetic.csv").read_bytes()
+    with (
+        patch.object(pd.DataFrame, "to_csv", side_effect=OSError("write probe")),
+        pytest.raises(ExperimentFailure) as error,
+    ):
+        run_experiment(config, schema, {})
+    failed = error.value.run_directory
+    assert failed != previous and error.value.status_saved
+    assert json.loads((failed / "manifest.json").read_text())["status"] == "failed"
+    journal = (tmp_path / "FAILED_EXPERIMENTS.md").read_text(encoding="utf-8")
+    assert str(failed.relative_to(tmp_path)) in journal
+    assert "write probe" not in journal
+    assert json.loads((previous / "manifest.json").read_text())["status"] == "complete"
+    assert (previous / "synthetic.csv").read_bytes() == original
