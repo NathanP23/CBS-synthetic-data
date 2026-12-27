@@ -1,0 +1,31 @@
+# Local environments, workspaces, and agent session records
+/.venv/
+/.local/
+/.worktrees/
+/.agent-runs/
+
+# Data and generated experiment artifacts
+/data/
+/inputs/
+/experiments/
+/logs/
+*.log
+*.log.*
+
+# Python and development-tool artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyright/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Local planning and operational records
+*.md
