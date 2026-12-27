@@ -30,7 +30,15 @@ def test_notebook_executes_in_fresh_project_kernel(tmp_path: Path) -> None:
         f"SOURCE_CSV = Path({str(source)!r})\n"
         "SAMPLE_SIZE = 4\n"
     )
-    notebook.cells.insert(2, injected)
+    configuration_cells = [
+        index
+        for index, cell in enumerate(notebook.cells)
+        if cell.cell_type == "code"
+        and "PROJECT_ROOT = Path(cbs_synth.__file__)" in cell.source
+        and "CONFIRMED_SCHEMA =" in cell.source
+    ]
+    assert len(configuration_cells) == 1
+    notebook.cells.insert(configuration_cells[0] + 1, injected)
     client = NotebookClient(
         notebook,
         timeout=90,
@@ -38,6 +46,12 @@ def test_notebook_executes_in_fresh_project_kernel(tmp_path: Path) -> None:
         resources={"metadata": {"path": str(root)}},
     )
     client.execute()
+    assert any(
+        "image/png" in output.get("data", {})
+        for cell in notebook.cells
+        if cell.cell_type == "code"
+        for output in cell.get("outputs", [])
+    ), "Notebook must produce at least one PNG figure"
     manifests = list((tmp_path / "experiments").glob("*/*/chow_liu/manifest.json"))
     assert len(manifests) == 1
     assert json.loads(manifests[0].read_text())["status"] == "complete"
