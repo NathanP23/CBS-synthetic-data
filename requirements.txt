@@ -1,1 +1,1 @@
-# No runtime dependencies are required by the current package.
+pandas==3.1.2
