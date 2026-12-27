@@ -7,7 +7,7 @@ name = "cbs-synth"
 version = "0.1.0"
 description = "Local synthetic tabular data research tools"
 requires-python = ">=3.11,<3.12"
-dependencies = ["pandas==3.1.2"]
+dependencies = ["pandas==3.1.2", "matplotlib==3.10.8"]
 
 [tool.setuptools]
 packages = ["cbs_synth", "cbs_synth.preprocessing"]
