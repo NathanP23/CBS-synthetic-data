@@ -117,3 +117,12 @@ def test_symlink_escape_is_rejected(tmp_path: Path) -> None:
     link.symlink_to(Path(tmp_path.anchor), target_is_directory=True)
     with pytest.raises(ValueError, match="inside the project"):
         configure_logging(link / "outside-project")
+
+
+def test_log_file_symlink_escape_is_rejected(tmp_path: Path) -> None:
+    """Reject a log-file symlink to outside the project before opening it."""
+    (tmp_path / "cbs_synth.log").symlink_to(
+        Path(tmp_path.anchor) / "outside-project-log"
+    )
+    with pytest.raises(ValueError, match="inside the project"):
+        configure_logging(tmp_path)

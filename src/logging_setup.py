@@ -37,12 +37,15 @@ def configure_logging(log_directory: Path, level: int = logging.INFO) -> logging
     if not directory.is_relative_to(project_root):
         raise ValueError("Log directory must be inside the project")
     directory.mkdir(parents=True, exist_ok=True)
+    log_file = directory / "cbs_synth.log"
+    if not log_file.resolve().is_relative_to(project_root):
+        raise ValueError("Log file must resolve inside the project")
     formatter = SanitizedFormatter(
         "[%(asctime)s] %(filename)s::%(funcName)s %(message)s",
         datefmt="%Y-%m-%d, %H:%M:%S",
     )
     file_handler = RotatingFileHandler(
-        directory / "cbs_synth.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8"
+        log_file, maxBytes=1_000_000, backupCount=3, encoding="utf-8"
     )
     console_handler = logging.StreamHandler()
     file_handler.setFormatter(formatter)
