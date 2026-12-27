@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cbs-synth"
+version = "0.1.0"
+description = "Local synthetic tabular data research tools"
+requires-python = ">=3.11,<3.12"
+dependencies = []
+
+[tool.setuptools]
+packages = ["cbs_synth"]
+package-dir = {cbs_synth = "src"}
