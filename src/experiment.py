@@ -13,14 +13,24 @@ from typing import Any
 
 import pandas as pd
 from cbs_synth.chow_liu import ChowLiuModel
-from cbs_synth.data import ColumnSchema, confirm_schema, load_csv
+from cbs_synth.data import (
+    ColumnSchema,
+    convert_numeric_columns,
+    load_csv,
+)
 from cbs_synth.evaluation import ExactMatchCount, count_exact_matches
+from cbs_synth.experiments.preprocessing import prepare_experiment_features
 from cbs_synth.logging_setup import configure_logging
+from cbs_synth.preprocessing import EqualWidthBinner
 
 
 @dataclass(frozen=True)
 class ExperimentConfig:
-    """Hold explicit local CSV, workspace, selected fields, sample count and seed."""
+    """Hold local input, sample settings, and optional numeric columns and bin count.
+
+    Numeric columns are explicitly converted to float64 and grouped using
+    training-only equal-width bins. Other selected columns remain categorical.
+    """
 
     workspace: Path
     input_csv: Path
@@ -29,17 +39,25 @@ class ExperimentConfig:
     sample_size: int
     sample_seed: int
     model: str = "chow_liu"
+    numeric_columns: tuple[str, ...] = ()
+    bin_count: int = 4
 
 
 @dataclass(frozen=True)
 class ExperimentResult:
-    """Expose an internal run directory, data, fitted model and exact-match count."""
+    """Expose an internal run, original features, grouped data, model and matches.
+
+    For numeric inputs, synthetic values are category labels and matches compare
+    grouped features. The binner is fitted state and may be sensitive.
+    """
 
     run_directory: Path
     source_data: pd.DataFrame
     synthetic_data: pd.DataFrame
     model: ChowLiuModel
     matches: ExactMatchCount
+    grouped_data: pd.DataFrame | None = None
+    binner: EqualWidthBinner | None = None
 
 
 class ExperimentFailure(RuntimeError):
@@ -111,6 +129,21 @@ def validate_config(
         or tuple(column.name for column in columns) != config.selected_columns
     ):
         raise ValueError("Selected columns must match the explicit schema")
+    if (
+        not isinstance(config.numeric_columns, tuple)
+        or any(not isinstance(name, str) for name in config.numeric_columns)
+        or len(set(config.numeric_columns)) != len(config.numeric_columns)
+        or not set(config.numeric_columns).issubset(config.selected_columns)
+    ):
+        raise ValueError("Numeric columns must be distinct selected columns")
+    if config.numeric_columns and any(
+        (column.name in config.numeric_columns)
+        != (column.statistical_type == "numeric")
+        or (column.name in config.numeric_columns and "feature" not in column.roles)
+        for column in columns
+    ):
+        raise ValueError("Numeric columns must match numeric feature declarations")
+    EqualWidthBinner(config.bin_count)
     return workspace, source
 
 
@@ -201,11 +234,13 @@ def run_experiment(
     """Fit, sample, evaluate and persist one internal CSV experiment explicitly.
 
     config selects a local workspace, source, columns, row count and research seed.
-    columns is the explicitly confirmed categorical schema; missing_values maps
+    columns is the explicitly confirmed input schema; missing_values maps
     selected or source columns to known typed missing markers. Reserve an ignored
     run before fitting, save the unchanged source, settings, schema, fitted state,
     generated CSV, exact-match count, environment, revision and sanitized log,
-    then reopen generated data and model to verify replay. Return in-memory results.
+    then reopen generated data and model to verify replay. Numeric features retain
+    original float64 values and also save grouped categories and fitted edges.
+    Their exact-match count applies to grouped labels. Return in-memory results.
     A failed or incomplete run raises ExperimentFailure and attempts to record its
     status and a sanitized failure journal entry; invalid configuration raises early.
     """
@@ -252,10 +287,17 @@ def run_experiment(
             for name, tokens in missing_values.items()
             if name in config.selected_columns
         }
-        confirmed = confirm_schema(selected, columns, selected_missing)
-        model = ChowLiuModel().fit(confirmed)
+        confirmed, model_input, binner = prepare_experiment_features(
+            selected,
+            columns,
+            selected_missing,
+            config.numeric_columns,
+            config.bin_count,
+        )
+        grouped = model_input.data
+        model = ChowLiuModel().fit(model_input)
         synthetic = model.sample(config.sample_size, seed=config.sample_seed)
-        matches = count_exact_matches(confirmed.data, synthetic)
+        matches = count_exact_matches(grouped, synthetic)
         settings = {
             "model": config.model,
             "source_relative_path": str(source.relative_to(root)),
@@ -266,10 +308,26 @@ def run_experiment(
             "sample_seed": config.sample_seed,
             "missing_values": dict(missing_values),
         }
+        if binner is not None:
+            settings["numeric_columns"] = list(config.numeric_columns)
+            settings["bin_count"] = config.bin_count
+            write_json(run / "binning.json", binner.to_state())
+            grouped.to_csv(run / "grouped.csv", index=False)
+            restored_binner = EqualWidthBinner.from_state(
+                json.loads((run / "binning.json").read_text(encoding="utf-8"))
+            )
+            reopened_grouped = load_csv(
+                run / "grouped.csv", ",", tuple(grouped.columns), {}
+            ).frame
+            if not restored_binner.transform(confirmed.data).equals(reopened_grouped):
+                raise ValueError("Grouped data replay verification failed")
         write_json(run / "settings.json", settings)
         write_json(run / "schema.json", [asdict(column) for column in columns])
         write_json(run / "model.json", model.to_state())
-        write_json(run / "metrics.json", asdict(matches))
+        metrics: dict[str, object] = asdict(matches)
+        if binner is not None:
+            metrics["comparison_basis"] = "grouped categories"
+        write_json(run / "metrics.json", metrics)
         confirmed.data.to_csv(run / "analysis.csv", index=False)
         synthetic.to_csv(run / "synthetic.csv", index=False)
         restored = ChowLiuModel.from_state(
@@ -287,6 +345,8 @@ def run_experiment(
         analysis = load_csv(
             run / "analysis.csv", ",", tuple(confirmed.data.columns), {}
         ).frame
+        if config.numeric_columns:
+            analysis = convert_numeric_columns(analysis, config.numeric_columns, {})
         if not analysis.equals(confirmed.data):
             raise ValueError("Analysis data reload verification failed")
         for name in ("settings.json", "schema.json", "metrics.json"):
@@ -306,7 +366,9 @@ def run_experiment(
         write_json(run / "manifest.json", manifest)
         if json.loads((run / "manifest.json").read_text(encoding="utf-8")) != manifest:
             raise ValueError("Experiment manifest verification failed")
-        return ExperimentResult(run, confirmed.data, synthetic, model, matches)
+        return ExperimentResult(
+            run, confirmed.data, synthetic, model, matches, grouped, binner
+        )
     except Exception:  # noqa: BLE001 - record every failed run without leaking values.
         if logger is not None:
             logger.error("Local experiment failed")
