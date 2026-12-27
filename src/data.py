@@ -93,7 +93,8 @@ def validate_dataframe(
     or boolean tokens; comparisons require matching scalar families, without
     numeric/string or boolean/integer coercion. Corresponding NumPy and Python
     scalars share a family. Reject token families absent from the column while
-    allowing a compatible token value that does not occur. Nulls are rejected. Return
+    allowing a compatible token value that does not occur. Nulls and nonfinite
+    numeric values are rejected, including numeric scalars in object columns. Return
     all rows and columns unchanged. Reject invalid schemas and missing cells with
     ValueError and non-frames with TypeError. Report 1-based column positions and
     counts without record values. Read and write no files.
@@ -123,6 +124,7 @@ def validate_dataframe(
                 "Missing-value declarations must contain finite scalar tokens"
             )
     missing_counts = []
+    nonfinite_counts = []
     incompatible_positions = []
     for position in range(frame.shape[1]):
         column = frame.iloc[:, position]
@@ -147,9 +149,26 @@ def validate_dataframe(
         )
         if count:
             missing_counts.append(f"{position + 1}: {count}")
+        nonfinite_count = sum(
+            1
+            for value, is_null in zip(values, missing, strict=True)
+            if not is_null
+            and pd.api.types.is_number(value)
+            and (
+                getattr(value, "real", value) in (math.inf, -math.inf)
+                or getattr(value, "imag", 0) in (math.inf, -math.inf)
+            )
+        )
+        if nonfinite_count:
+            nonfinite_counts.append(f"{position + 1}: {nonfinite_count}")
     if missing_counts:
         raise ValueError(
             "Missing values by column position: " + ", ".join(missing_counts)
+        )
+    if nonfinite_counts:
+        raise ValueError(
+            "Nonfinite numeric values by column position: "
+            + ", ".join(nonfinite_counts)
         )
     if incompatible_positions:
         raise ValueError(

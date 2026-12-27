@@ -418,7 +418,7 @@ def test_pytest_imports_current_worktree_source() -> None:
 def test_numpy_scalar_matches_same_type_missing_marker(
     value: object, marker: str | float | bool
 ) -> None:
-    """Reject an object-dtype NumPy scalar declared missing using the equivalent Python type."""
+    """Reject an object-dtype NumPy scalar declared missing using the equivalent Python type. No return value."""
     frame = pd.DataFrame({"a": pd.Series([value], dtype=object)})
     with pytest.raises(ValueError, match="1: 1"):
         load_dataframe(frame, {"a": (marker,)})
@@ -437,7 +437,7 @@ def test_numpy_scalar_matches_same_type_missing_marker(
 def test_numpy_scalar_does_not_match_different_type_missing_marker(
     value: object, marker: str | float | bool
 ) -> None:
-    """Keep scalar type distinctions instead of coercing unrelated missing tokens."""
+    """Keep scalar type distinctions instead of coercing unrelated missing tokens. No return value."""
     frame = pd.DataFrame({"a": pd.Series([value], dtype=object)})
     with pytest.raises(ValueError, match="incompatible"):
         load_dataframe(frame, {"a": (marker,)})
@@ -446,7 +446,7 @@ def test_numpy_scalar_does_not_match_different_type_missing_marker(
 def test_incompatible_missing_token_type_is_rejected_without_disclosing_values() -> (
     None
 ):
-    """Reject numeric tokens for text columns instead of silently missing matches."""
+    """Reject numeric tokens for text columns instead of silently missing matches. No return value."""
     frame = pd.DataFrame({"code": ["-9", "001"]}, dtype="string")
     with pytest.raises(ValueError, match="incompatible") as raised:
         load_dataframe(frame, {"code": (-9.0,)})
@@ -455,13 +455,13 @@ def test_incompatible_missing_token_type_is_rejected_without_disclosing_values()
 
 
 def test_same_type_missing_token_may_be_absent() -> None:
-    """Allow a compatible sentinel that simply is not present in the sample."""
+    """Allow a compatible sentinel that simply is not present in the sample. No return value."""
     frame = pd.DataFrame({"code": ["001", "002"]}, dtype="string")
     assert load_dataframe(frame, {"code": ("-9",)}).frame.equals(frame)
 
 
 def test_mixed_type_column_matches_each_declared_type_separately() -> None:
-    """Check only a same-type token matches in a mixed object column."""
+    """Check only a same-type token matches in a mixed object column. No return value."""
     frame = pd.DataFrame({"code": pd.Series(["-9", -9, 2.0, True], dtype=object)})
     with pytest.raises(ValueError, match="1: 1"):
         load_dataframe(frame, {"code": (-9,)})
@@ -471,7 +471,7 @@ def test_mixed_type_column_matches_each_declared_type_separately() -> None:
 def test_conversion_checks_source_markers_and_leaves_float_marker_confirmation_explicit() -> (
     None
 ):
-    """Apply source text markers before conversion; validate float markers separately."""
+    """Apply source text markers before conversion; validate float markers separately. No return value."""
     import cbs_synth.data as input_data
 
     frame = pd.DataFrame({"grade": ["-9", "2"]}, dtype="string")
@@ -489,3 +489,79 @@ def test_unsupported_scalar_type_does_not_match_declared_marker() -> None:
     frame = pd.DataFrame({"when": [pd.Timestamp("2020-01-01")]})
     with pytest.raises(ValueError, match="incompatible"):
         load_dataframe(frame, {"when": ("2020-01-01",)})
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("-inf")])
+@pytest.mark.parametrize("action", ["load", "proposal", "confirm"])
+def test_nonfinite_dataframe_values_are_rejected_at_every_boundary(
+    value: float, action: str
+) -> None:
+    """Reject positive and negative infinity without mutating or exposing records. No return value."""
+    frame = pd.DataFrame({"grade": [1.0, value]})
+    original = frame.copy(deep=True)
+    with pytest.raises(ValueError, match="[Nn]onfinite") as raised:
+        if action == "load":
+            load_dataframe(frame, {})
+        elif action == "proposal":
+            propose_schema(frame, {})
+        else:
+            confirm_schema(
+                frame, (ColumnSchema("grade", "float64", "numeric", ("feature",)),), {}
+            )
+    assert str(value) not in str(raised.value)
+    assert_frame_equal(frame, original)
+
+
+@pytest.mark.parametrize("value", ["inf", "-inf", "1e309", "-1e309"])
+def test_csv_nonfinite_numeric_conversion_is_rejected_without_values(
+    tmp_path: Path, value: str
+) -> None:
+    """Preserve raw text until explicit numeric conversion rejects infinities. No return value."""
+    import cbs_synth.data as input_data
+
+    path = tmp_path / "input.csv"
+    path.write_text("code;grade\n001;" + value + "\n", encoding="utf-8")
+    loaded = load_csv(path, ";", ("code", "grade"), {})
+    with pytest.raises(ValueError) as raised:
+        input_data.convert_numeric_columns(loaded.frame, ("grade",), {})
+    assert value not in str(raised.value)
+    assert loaded.frame["code"].tolist() == ["001"]
+    assert loaded.frame["grade"].tolist() == [value]
+
+
+@pytest.mark.parametrize(
+    "value", [np.float64("inf"), Decimal("-Infinity"), complex(1, float("inf"))]
+)
+def test_nonfinite_object_numeric_values_are_rejected(value: object) -> None:
+    """Reject infinite numeric scalars even in object columns without exposing values. No return value."""
+    frame = pd.DataFrame({"grade": pd.Series([value], dtype=object)})
+    with pytest.raises(ValueError, match="[Nn]onfinite") as raised:
+        load_dataframe(frame, {})
+    assert str(value) not in str(raised.value)
+
+
+def test_literal_infinity_text_is_preserved_as_categorical() -> None:
+    """Keep text labels untouched until a user explicitly requests numeric conversion. No return value."""
+    frame = pd.DataFrame({"label": ["inf", "-inf"]}, dtype="string")
+    assert load_dataframe(frame, {}).frame.equals(frame)
+
+
+def test_finite_numeric_boundaries_are_preserved() -> None:
+    """Accept maximum float64, smallest positive subnormal and large finite integers. No return value."""
+    frame = pd.DataFrame(
+        {
+            "floating": [np.finfo(np.float64).max, np.nextafter(0.0, 1.0)],
+            "integer": pd.Series([10**500, -(10**500)], dtype=object),
+        }
+    )
+    assert_frame_equal(load_dataframe(frame, {}).frame, frame)
+
+
+def test_nonfinite_counts_are_reported_by_column_position() -> None:
+    """Report counts by position while withholding the nonfinite values themselves. No return value."""
+    frame = pd.DataFrame(
+        {"first": [float("inf"), 1.0], "second": [float("-inf"), float("inf")]}
+    )
+    with pytest.raises(ValueError, match=r"1: 1, 2: 2") as raised:
+        load_dataframe(frame, {})
+    assert "-inf" not in str(raised.value)
