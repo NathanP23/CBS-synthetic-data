@@ -410,11 +410,14 @@ def test_save_error_preserves_previous_run_and_records_failure(
     previous = run_experiment(config, schema, {}).run_directory
     original = (previous / "synthetic.csv").read_bytes()
     with (
-        patch.object(pd.DataFrame, "to_csv", side_effect=OSError("write probe")),
+        patch.object(
+            pd.DataFrame, "to_csv", side_effect=OSError("write probe")
+        ) as write_csv,
         pytest.raises(ExperimentFailure) as error,
     ):
         run_experiment(config, schema, {})
     failed = error.value.run_directory
+    write_csv.assert_called_once_with(failed / "analysis.csv", index=False)
     assert failed != previous and error.value.status_saved
     assert json.loads((failed / "manifest.json").read_text())["status"] == "failed"
     journal = (tmp_path / "FAILED_EXPERIMENTS.md").read_text(encoding="utf-8")
