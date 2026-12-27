@@ -15,6 +15,9 @@ def test_known_kl() -> None:
     assert kl_divergence([0.75, 0.25], [0.5, 0.5]) == pytest.approx(
         0.75 * math.log(1.5) + 0.25 * math.log(0.5)
     )
+    assert kl_divergence([0.5, 0.5], [0.75, 0.25]) == pytest.approx(
+        0.5 * math.log(4 / 3)
+    )
 
 
 @pytest.mark.parametrize(
