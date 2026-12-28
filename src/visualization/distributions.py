@@ -47,9 +47,9 @@ def plot_distribution_comparison(
         0.4,
         label="Synthetic",
     )
-    axes.set_xticks(positions, labels, rotation=45, ha="right")
-    axes.set_xlabel(column_label)
+    axes.set_xticks(positions, labels, rotation=45, ha="right", parse_math=False)
+    axes.set_xlabel(column_label, parse_math=False)
     axes.set_ylabel("Proportion of rows")
-    axes.set_title(f"Distribution of {column_label}")
+    axes.set_title(f"Distribution of {column_label}", parse_math=False)
     axes.legend()
     return figure

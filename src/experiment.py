@@ -20,6 +20,7 @@ from cbs_synth.data import (
 )
 from cbs_synth.evaluation import ExactMatchCount, count_exact_matches
 from cbs_synth.experiments.preprocessing import prepare_experiment_features
+from cbs_synth.experiments.reports import save_report
 from cbs_synth.logging_setup import configure_logging
 from cbs_synth.preprocessing import EqualWidthBinner
 
@@ -237,7 +238,7 @@ def run_experiment(
     columns is the explicitly confirmed input schema; missing_values maps
     selected or source columns to known typed missing markers. Reserve an ignored
     run before fitting, save the unchanged source, settings, schema, fitted state,
-    generated CSV, exact-match count, environment, revision and sanitized log,
+    generated CSV, exact-match count, internal report, environment and sanitized log,
     then reopen generated data and model to verify replay. Numeric features retain
     original float64 values and also save grouped categories and fitted edges.
     Their exact-match count applies to grouped labels. Return in-memory results.
@@ -279,7 +280,6 @@ def run_experiment(
             "fit_seed": "fitting is deterministic",
             "evaluation_seed": "exact-match counting is deterministic",
             "holdout": "not specified for this input workflow",
-            "plots": "not implemented at this stage",
         }
         selected = loaded.frame.loc[:, list(config.selected_columns)].copy()
         selected_missing = {
@@ -356,6 +356,9 @@ def run_experiment(
             != settings["source_sha256"]
         ):
             raise ValueError("Source snapshot verification failed")
+        manifest["report"] = save_report(
+            run, confirmed.data, grouped, synthetic, model, binner
+        )
         logger.info("Local experiment artifacts verified")
         if not (run / "logs" / "cbs_synth.log").read_text(encoding="utf-8"):
             raise ValueError("Experiment log verification failed")

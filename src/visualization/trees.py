@@ -50,6 +50,7 @@ def plot_chow_liu_tree(model: ChowLiuModel) -> Figure:
         axes.annotate(
             node,
             (x, y),
+            parse_math=False,
             xytext=(18, 0),
             textcoords="offset points",
             ha="left",

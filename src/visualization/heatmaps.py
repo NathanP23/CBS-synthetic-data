@@ -31,8 +31,8 @@ def plot_mutual_information(information: pd.DataFrame) -> Figure:
     image = axes.imshow(values, cmap="viridis")
     labels = [str(label) for label in information.index]
     positions = list(range(len(labels)))
-    axes.set_xticks(positions, labels, rotation=45, ha="right")
-    axes.set_yticks(positions, labels)
+    axes.set_xticks(positions, labels, rotation=45, ha="right", parse_math=False)
+    axes.set_yticks(positions, labels, parse_math=False)
     axes.set_xlabel("Feature")
     axes.set_ylabel("Feature")
     axes.set_title("Pairwise mutual information")
@@ -76,12 +76,16 @@ def plot_joint_difference(
     image = axes.imshow(
         values, cmap="RdBu_r", vmin=-limit, vmax=limit, interpolation="nearest"
     )
-    axes.set_yticks(range(len(rows)), category_labels(rows))
+    axes.set_yticks(range(len(rows)), category_labels(rows), parse_math=False)
     axes.set_xticks(
-        range(len(columns)), category_labels(columns), rotation=45, ha="right"
+        range(len(columns)),
+        category_labels(columns),
+        rotation=45,
+        ha="right",
+        parse_math=False,
     )
-    axes.set_ylabel(row)
-    axes.set_xlabel(column)
+    axes.set_ylabel(row, parse_math=False)
+    axes.set_xlabel(column, parse_math=False)
     axes.set_title("Joint proportions: synthetic minus source")
     figure.colorbar(image, ax=axes, label="Difference (percentage points)")
     return figure
