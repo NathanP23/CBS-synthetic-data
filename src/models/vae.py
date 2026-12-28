@@ -145,3 +145,89 @@ def negative_elbo(
     if not torch.isfinite(total):
         raise ArithmeticError("Nonfinite negative ELBO")
     return ELBOResult(total, nll, kl)
+
+
+def train_vae(
+    x: Tensor,
+    *,
+    seed: int,
+    epochs: int = 50,
+    learning_rate: float = 0.001,
+    latent_dim: int = 2,
+    batch_size: int = 64,
+    sigma: float = 0.2,
+) -> tuple[GaussianVAE, list[ELBOResult]]:
+    """Fit a fresh CPU VAE to standardized float32 rows and return model and history.
+
+    Use an unsigned 32-bit training seed for initialization, shuffling
+    and posterior draws. Adam uses a positive normal float32 learning rate.
+    Epoch count, latent width and batch size are positive integers. Decoder
+    scale sigma is in standardized units. Each epoch records detached float64
+    means of pre-update losses in nats per row, including the final short batch.
+    Preserve input gradients and restore the caller's CPU RNG after initialization.
+    Invalid inputs raise ValueError and numerical failures raise ArithmeticError.
+    """
+    check_batch(x)
+    # Torch 2.2.2 CPU repeats streams for seeds differing by 2**32.
+    if type(seed) is not int or not 0 <= seed < 2**32:
+        raise ValueError("Expected an unsigned 32-bit training seed")
+    if any(type(size) is not int or size < 1 for size in (epochs, batch_size)):
+        raise ValueError("Epochs and batch size must be positive integers")
+    limits = torch.finfo(torch.float32)
+    if (
+        type(learning_rate) not in (int, float)
+        or not limits.tiny <= learning_rate <= limits.max
+    ):
+        raise ValueError("Learning rate must be a positive normal float32")
+
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    with torch.random.fork_rng(devices=[]):
+        torch.set_rng_state(generator.get_state())
+        model = GaussianVAE(x.shape[1], latent_dim)
+        generator.set_state(torch.get_rng_state())
+
+    optimizer = torch.optim.Adam(model.parameters(), lr=float(learning_rate))
+    history = []
+    data = x.detach()
+    for _ in range(epochs):
+        totals = torch.zeros(3, dtype=torch.float64, device="cpu")
+        order = torch.randperm(len(data), generator=generator, device="cpu")
+        for indices in order.split(min(batch_size, len(data))):
+            batch = data[indices]
+            noise = torch.randn(
+                (len(batch), latent_dim),
+                generator=generator,
+                dtype=data.dtype,
+                device="cpu",
+            )
+            optimizer.zero_grad(set_to_none=True)
+            loss = negative_elbo(batch, *model(batch, noise), sigma=sigma)
+            loss.total.backward()
+            if any(
+                p.grad is None or not torch.isfinite(p.grad).all()
+                for p in model.parameters()
+            ):
+                raise ArithmeticError("Missing or nonfinite VAE gradient")
+            try:
+                optimizer.step()
+            except RuntimeError as error:
+                # PyTorch 2.2 reports scalar conversion overflow as RuntimeError.
+                if "cannot be converted to type float without overflow" not in str(
+                    error
+                ):
+                    raise
+                raise ArithmeticError("Adam update exceeds float32 range") from error
+            if any(not torch.isfinite(p).all() for p in model.parameters()):
+                raise ArithmeticError("Nonfinite VAE parameter after Adam update")
+            if any(
+                not torch.isfinite(value).all()
+                for state in optimizer.state.values()
+                for value in state.values()
+                if isinstance(value, Tensor)
+            ):
+                raise ArithmeticError("Nonfinite Adam state")
+            terms = torch.stack((loss.total, loss.reconstruction, loss.kl))
+            totals += terms.detach().double() * len(batch)
+        history.append(ELBOResult(*torch.unbind(totals / len(data))))
+    optimizer.zero_grad(set_to_none=True)
+    return model, history
