@@ -61,8 +61,8 @@ def plot_joint_difference(
     table = aligned_frequencies(source, generated, [row, column])
     differences = dict(
         zip(
-            table["cell"],
-            100 * (table["generated_frequency"] - table["source_frequency"]),
+            table["cell"].tolist(),
+            100 * (table["generated_frequency"] - table["source_frequency"]).to_numpy(),
             strict=True,
         )
     )

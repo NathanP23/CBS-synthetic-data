@@ -126,9 +126,9 @@ def validate_dataframe(
     missing_counts = []
     nonfinite_counts = []
     incompatible_positions = []
-    for position in range(frame.shape[1]):
+    for position, name in enumerate(frame.columns):
         column = frame.iloc[:, position]
-        tokens = missing_values.get(frame.columns[position], ())
+        tokens = missing_values.get(name, ())
         missing = column.isna().tolist()
         values = column.tolist()
         kinds = {

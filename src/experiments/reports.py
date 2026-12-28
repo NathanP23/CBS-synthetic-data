@@ -132,7 +132,7 @@ def source_figure(values: pd.Series, bins: int | None) -> Figure:
         axes.bar(range(len(counts)), counts.to_list())
         axes.set_xticks(
             range(len(counts)),
-            counts.index.astype(str).tolist(),
+            [str(label) for label in counts.index],
             rotation=45,
             ha="right",
             parse_math=False,
