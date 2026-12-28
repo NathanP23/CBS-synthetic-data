@@ -27,17 +27,39 @@ def check_batch(values: Tensor, width: int | None = None) -> None:
         )
 
 
+def cpu_generator(seed: int) -> torch.Generator:
+    """Return a local CPU stream or raise ValueError for a non-uint32 seed."""
+    # Torch 2.2.2 CPU repeats streams for seeds differing by 2**32.
+    if type(seed) is not int or not 0 <= seed < 2**32:
+        raise ValueError("Expected an unsigned 32-bit seed")
+    return torch.Generator(device="cpu").manual_seed(seed)
+
+
+def decoder_scale(sigma: float) -> float:
+    """Return a Gaussian standard deviation or reject invalid float32 scales."""
+    limits = torch.finfo(torch.float32)
+    if type(sigma) not in (int, float) or not limits.tiny <= sigma <= limits.max:
+        raise ValueError("Decoder standard deviation must be a positive normal float32")
+
+    return float(sigma)
+
+
 class GaussianVAE(nn.Module):
     """Encode standardized observations and decode latent draws to feature means."""
 
-    def __init__(self, features: int, latent_dim: int = 2) -> None:
+    def __init__(
+        self, features: int, latent_dim: int = 2, *, sigma: float = 0.2
+    ) -> None:
         """Initialize CPU layers using the current Torch RNG and return nothing.
 
-        Both feature and latent widths must be positive integers or raise ValueError.
+        Require positive integer widths and a positive normal float32 decoder
+        standard deviation in standardized units. Invalid values raise ValueError.
+        Save sigma separately from the parameter state dictionary.
         """
         super().__init__()
         if any(type(size) is not int or size < 1 for size in (features, latent_dim)):
             raise ValueError("Feature and latent dimensions must be positive integers")
+        self.sigma = decoder_scale(sigma)
         self.features = features
         self.latent_dim = latent_dim
         self.encoder = nn.Sequential(
@@ -75,6 +97,37 @@ class GaussianVAE(nn.Module):
         if not torch.isfinite(prediction).all():
             raise ArithmeticError("Nonfinite decoder means")
         return prediction
+
+    @torch.no_grad()
+    def sample_prior(self, row_count: int, *, seed: int) -> Tensor:
+        """Draw standardized CPU float32 rows of shape (row_count, features).
+
+        Draw fresh standard normal latent vectors, then independent Gaussian
+        observation noise at the training scale. Use a separate sampling seed.
+        No encoding, inverse scaling, clipping or global RNG changes. Replay
+        assumes the same weights, scale, row count, seed and CPU environment.
+        Invalid counts or seeds raise ValueError and nonfinite draws raise
+        ArithmeticError. Zero rows return an empty matrix.
+        """
+        if type(row_count) is not int or row_count < 0:
+            raise ValueError("Row count must be a nonnegative integer")
+        generator = cpu_generator(seed)
+        if row_count == 0:
+            return torch.empty((0, self.features), device="cpu", dtype=torch.float32)
+        z = torch.randn(
+            (row_count, self.latent_dim),
+            generator=generator,
+            device="cpu",
+            dtype=torch.float32,
+        )
+        means = self.decode(z)
+        noise = torch.randn(
+            means.shape, generator=generator, device="cpu", dtype=torch.float32
+        )
+        samples = means + self.sigma * noise
+        if not torch.isfinite(samples).all():
+            raise ArithmeticError("Nonfinite Gaussian sample")
+        return samples
 
     def forward(self, x: Tensor, noise: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         """Return reconstruction means, posterior means and posterior log variances.
@@ -129,11 +182,7 @@ def negative_elbo(
         or x.shape[0] != mean.shape[0]
     ):
         raise ValueError("Observation and posterior batches must align exactly")
-    limits = torch.finfo(torch.float32)
-    if type(sigma) not in (int, float) or not limits.tiny <= sigma <= limits.max:
-        raise ValueError("Decoder standard deviation must be a positive normal float32")
-
-    scale = float(sigma)
+    scale = decoder_scale(sigma)
     residual = (x - reconstruction) / scale
     normalizer = math.log(scale) + 0.5 * math.log(2 * math.pi)
     nll = (0.5 * residual.square() + normalizer).sum(dim=1).mean()
@@ -168,9 +217,7 @@ def train_vae(
     Invalid inputs raise ValueError and numerical failures raise ArithmeticError.
     """
     check_batch(x)
-    # Torch 2.2.2 CPU repeats streams for seeds differing by 2**32.
-    if type(seed) is not int or not 0 <= seed < 2**32:
-        raise ValueError("Expected an unsigned 32-bit training seed")
+    generator = cpu_generator(seed)
     if any(type(size) is not int or size < 1 for size in (epochs, batch_size)):
         raise ValueError("Epochs and batch size must be positive integers")
     limits = torch.finfo(torch.float32)
@@ -180,10 +227,9 @@ def train_vae(
     ):
         raise ValueError("Learning rate must be a positive normal float32")
 
-    generator = torch.Generator(device="cpu").manual_seed(seed)
     with torch.random.fork_rng(devices=[]):
         torch.set_rng_state(generator.get_state())
-        model = GaussianVAE(x.shape[1], latent_dim)
+        model = GaussianVAE(x.shape[1], latent_dim, sigma=sigma)
         generator.set_state(torch.get_rng_state())
 
     optimizer = torch.optim.Adam(model.parameters(), lr=float(learning_rate))
@@ -201,7 +247,7 @@ def train_vae(
                 device="cpu",
             )
             optimizer.zero_grad(set_to_none=True)
-            loss = negative_elbo(batch, *model(batch, noise), sigma=sigma)
+            loss = negative_elbo(batch, *model(batch, noise), sigma=model.sigma)
             loss.total.backward()
             if any(
                 p.grad is None or not torch.isfinite(p.grad).all()
