@@ -4,7 +4,7 @@ import math
 
 import pandas as pd
 import pytest
-from cbs_synth.research_metrics import continuous_summary
+from cbs_synth.research_metrics import continuous_summary, pearson_matrix
 from pandas.testing import assert_frame_equal
 
 
@@ -104,3 +104,66 @@ def test_nonrepresentable_mean_preserves_centered_moments() -> None:
     assert row["variance"] == pytest.approx(0.25, abs=1e-12)
     assert row["skewness"] == pytest.approx(0.0, abs=1e-12)
     assert row["excess_kurtosis"] == pytest.approx(-2.0, abs=1e-12)
+
+
+def test_pearson_known_values_order_and_constants() -> None:
+    """Check a nonperfect correlation, perfect signs and undefined constant row/column."""
+    frame = pd.DataFrame(
+        {
+            "x": [0.0, 1.0, 2.0],
+            "y": [0.0, 0.0, 1.0],
+            "inverse": [2.0, 1.0, 0.0],
+            "fixed": [7.0, 7.0, 7.0],
+        }
+    )
+    original = frame.copy(deep=True)
+    matrix = pearson_matrix(frame)
+    assert matrix.index.tolist() == list(frame.columns)
+    assert matrix.columns.tolist() == list(frame.columns)
+    assert matrix.loc["x", "y"] == pytest.approx(math.sqrt(3) / 2, abs=1e-12)
+    assert matrix.loc["y", "x"] == pytest.approx(math.sqrt(3) / 2, abs=1e-12)
+    assert matrix.loc["x", "inverse"] == pytest.approx(-1.0, abs=1e-12)
+    assert matrix.loc["x", "x"] == pytest.approx(1.0, abs=1e-12)
+    assert matrix.loc["fixed"].isna().to_numpy().all()
+    assert matrix["fixed"].isna().to_numpy().all()
+    assert_frame_equal(frame, original)
+
+
+def test_pearson_extreme_scales_large_offset_and_singleton() -> None:
+    """Compute perfect relationships despite scale extremes and large offsets."""
+    frame = pd.DataFrame(
+        {
+            "large": [-1e300, 0.0, 1e300],
+            "tiny": [1e-300, 0.0, -1e-300],
+            "offset": [2**52, 2**52 + 1, 2**52 + 2],
+        }
+    )
+    matrix = pearson_matrix(frame)
+    assert matrix.loc["large", "tiny"] == pytest.approx(-1.0, abs=1e-12)
+    assert matrix.loc["large", "offset"] == pytest.approx(1.0, abs=1e-12)
+    assert math.isnan(pearson_matrix(pd.DataFrame({"x": [1.0]})).loc["x", "x"])
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        pd.DataFrame(),
+        pd.DataFrame([[1, 2]], columns=["a", "a"]),
+        pd.DataFrame({" ": [1]}),
+        pd.DataFrame({1: [1]}),
+        pd.DataFrame({"x": [0.0, float("nan")]}),
+        pd.DataFrame({"x": [0.0, float("inf")]}),
+    ],
+)
+def test_pearson_rejects_invalid_frames(frame: pd.DataFrame) -> None:
+    """Reject invalid schemas and missing or nonfinite numerical observations."""
+    with pytest.raises(ValueError):
+        pearson_matrix(frame)
+
+
+def test_pearson_rejects_nonnumeric_input() -> None:
+    """Reject non-DataFrame input and nonnumeric columns with TypeError."""
+    with pytest.raises(TypeError):
+        pearson_matrix([1, 2])  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        pearson_matrix(pd.DataFrame({"x": ["1", "2"]}))

@@ -1,6 +1,6 @@
 """Empirical distribution summaries and comparisons for research."""
 
-from .continuous import continuous_summary
+from .continuous import continuous_summary, pearson_matrix
 from .divergence import kl_divergence
 from .frequencies import aligned_frequencies
 from .jensen_shannon import jensen_shannon
@@ -12,4 +12,5 @@ __all__ = [
     "jensen_shannon",
     "kl_divergence",
     "missing_source_mass",
+    "pearson_matrix",
 ]
