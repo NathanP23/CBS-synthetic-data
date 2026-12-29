@@ -1,4 +1,4 @@
-"""Run and persist a local, explicitly configured Chow–Liu experiment."""
+"""Run and persist a local, explicitly configured synthetic data experiment."""
 
 import hashlib
 import json
@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 from cbs_synth.chow_liu import ChowLiuModel
@@ -24,13 +24,18 @@ from cbs_synth.experiments.reports import save_report
 from cbs_synth.logging_setup import configure_logging
 from cbs_synth.preprocessing import EqualWidthBinner
 
+if TYPE_CHECKING:
+    from .experiments.vae_run import VAEExperimentResult
+
 
 @dataclass(frozen=True)
 class ExperimentConfig:
     """Hold local input, sample settings, and optional numeric columns and bin count.
 
-    Numeric columns are explicitly converted to float64 and grouped using
+    Chow–Liu numeric columns are explicitly converted to float64 and grouped using
     training-only equal-width bins. Other selected columns remain categorical.
+    VAE uses continuous features, a separate fit seed and Gaussian sigma
+    in standardized units. Leave options for the other model at defaults.
     """
 
     workspace: Path
@@ -42,6 +47,12 @@ class ExperimentConfig:
     model: str = "chow_liu"
     numeric_columns: tuple[str, ...] = ()
     bin_count: int = 4
+    fit_seed: int | None = None
+    epochs: int = 50
+    learning_rate: float = 0.001
+    latent_dim: int = 2
+    batch_size: int = 64
+    sigma: float = 0.2
 
 
 @dataclass(frozen=True)
@@ -111,7 +122,7 @@ def validate_config(
     source = config.input_csv.resolve()
     if not source.is_relative_to(root) or not source.is_file():
         raise ValueError("Input CSV must be an existing project-local file")
-    if config.model != "chow_liu":
+    if config.model not in ("chow_liu", "vae"):
         raise ValueError("Unsupported experiment model")
     if (
         isinstance(config.sample_size, bool)
@@ -144,16 +155,37 @@ def validate_config(
         for column in columns
     ):
         raise ValueError("Numeric columns must match numeric feature declarations")
-    EqualWidthBinner(config.bin_count)
+    if config.model == "vae":
+        from .experiments.vae_run import validate_vae_config
+
+        validate_vae_config(config)
+    else:
+        if any(
+            getattr(config, key) != getattr(ExperimentConfig, key)
+            for key in (
+                "fit_seed",
+                "epochs",
+                "learning_rate",
+                "batch_size",
+                "latent_dim",
+                "sigma",
+            )
+        ):
+            raise ValueError("VAE training options require model='vae'")
+        EqualWidthBinner(config.bin_count)
     return workspace, source
 
 
-def reserve_run(workspace: Path, root: Path) -> tuple[Path, datetime]:
-    """Reserve a unique ignored Chow–Liu run under workspace and return path and time.
+def reserve_run(
+    workspace: Path, root: Path, model: str = "chow_liu"
+) -> tuple[Path, datetime]:
+    """Reserve a unique ignored model run under workspace and return path and time.
 
     The run directory is created exclusively before fitting; collisions receive a
     numeric suffix. Raise OSError if it cannot be reserved. No records are written.
     """
+    if model not in ("chow_liu", "vae"):
+        raise ValueError("Unsupported experiment model")
     now = datetime.now().astimezone()
     day = workspace / "experiments" / now.strftime("%Y-%m-%d")
     check_output_path(day, root)
@@ -165,7 +197,7 @@ def reserve_run(workspace: Path, root: Path) -> tuple[Path, datetime]:
             candidate.mkdir(exist_ok=False)
         except FileExistsError:
             continue
-        run = candidate / "chow_liu"
+        run = candidate / model
         run.mkdir(exist_ok=False)
         return run, now
     raise OSError("Unable to reserve a unique experiment")
@@ -218,7 +250,7 @@ def append_failed_experiment(root: Path, run: Path, revision: str | None) -> Non
     timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
     entry = (
         f"\n- {timestamp} | Run: {run.relative_to(root)} | Code: {revision or 'unavailable'} "
-        "| Model: chow_liu | Hypothesis/threshold: not applicable to execution "
+        f"| Model: {run.name} | Hypothesis/threshold: not applicable to execution "
         "| Result/uncertainty: unavailable | Failure type: execution or persistence "
         "| Evidence: internal run directory | Cause: unconfirmed "
         "| Next: inspect local status and configuration | Disposition: unresolved\n"
@@ -231,7 +263,7 @@ def run_experiment(
     config: ExperimentConfig,
     columns: tuple[ColumnSchema, ...],
     missing_values: Mapping[str, tuple[str | int | float | bool, ...]],
-) -> ExperimentResult:
+) -> "ExperimentResult | VAEExperimentResult":
     """Fit, sample, evaluate and persist one internal CSV experiment explicitly.
 
     config selects a local workspace, source, columns, row count and research seed.
@@ -239,7 +271,8 @@ def run_experiment(
     selected or source columns to known typed missing markers. Reserve an ignored
     run before fitting, save the unchanged source, settings, schema, fitted state,
     generated CSV, exact-match count, internal report, environment and sanitized log,
-    then reopen generated data and model to verify replay. Numeric features retain
+    then reopen generated data and model to verify replay. VAE uses continuous
+    original units and records epoch losses. Chow–Liu numeric features retain
     original float64 values and also save grouped categories and fitted edges.
     Their exact-match count applies to grouped labels. Return in-memory results.
     A failed or incomplete run raises ExperimentFailure and attempts to record its
@@ -247,7 +280,7 @@ def run_experiment(
     """
     root = project_directory().resolve()
     workspace, source = validate_config(config, columns, root)
-    run, started = reserve_run(workspace, root)
+    run, started = reserve_run(workspace, root, config.model)
     revision, dirty = code_revision(root)
     manifest: dict[str, Any] = {
         "status": "incomplete",
@@ -259,7 +292,7 @@ def run_experiment(
         "pandas": pd.__version__,
         "platform": platform.platform(),
         "device": "cpu",
-        "fit_seed": None,
+        "fit_seed": config.fit_seed,
         "evaluation_seed": None,
     }
     logger: logging.Logger | None = None
@@ -275,29 +308,19 @@ def run_experiment(
         )
         manifest["source_rows"] = loaded.metadata.row_count
         manifest["source_columns"] = len(loaded.metadata.columns)
-        manifest["unavailable"] = {
-            "training_history": "not applicable to Chow–Liu",
-            "fit_seed": "fitting is deterministic",
-            "evaluation_seed": "exact-match counting is deterministic",
-            "holdout": "not specified for this input workflow",
-        }
+        if config.model == "chow_liu":
+            manifest["unavailable"] = {
+                "training_history": "not applicable to Chow–Liu",
+                "fit_seed": "fitting is deterministic",
+                "evaluation_seed": "exact-match counting is deterministic",
+                "holdout": "not specified for this input workflow",
+            }
         selected = loaded.frame.loc[:, list(config.selected_columns)].copy()
         selected_missing = {
             name: tokens
             for name, tokens in missing_values.items()
             if name in config.selected_columns
         }
-        confirmed, model_input, binner = prepare_experiment_features(
-            selected,
-            columns,
-            selected_missing,
-            config.numeric_columns,
-            config.bin_count,
-        )
-        grouped = model_input.data
-        model = ChowLiuModel().fit(model_input)
-        synthetic = model.sample(config.sample_size, seed=config.sample_seed)
-        matches = count_exact_matches(grouped, synthetic)
         settings = {
             "model": config.model,
             "source_relative_path": str(source.relative_to(root)),
@@ -308,46 +331,75 @@ def run_experiment(
             "sample_seed": config.sample_seed,
             "missing_values": dict(missing_values),
         }
-        if binner is not None:
-            settings["numeric_columns"] = list(config.numeric_columns)
-            settings["bin_count"] = config.bin_count
-            write_json(run / "binning.json", binner.to_state())
-            grouped.to_csv(run / "grouped.csv", index=False)
-            restored_binner = EqualWidthBinner.from_state(
-                json.loads((run / "binning.json").read_text(encoding="utf-8"))
+        if config.model == "vae":
+            from .experiments.vae_run import fit_vae_run
+
+            result = fit_vae_run(
+                run, config, selected, columns, selected_missing, settings, manifest
             )
-            reopened_grouped = load_csv(
-                run / "grouped.csv", ",", tuple(grouped.columns), {}
+            result.source_data.to_csv(run / "analysis.csv", index=False)
+        else:
+            confirmed, model_input, binner = prepare_experiment_features(
+                selected,
+                columns,
+                selected_missing,
+                config.numeric_columns,
+                config.bin_count,
+            )
+            grouped = model_input.data
+            model = ChowLiuModel().fit(model_input)
+            synthetic = model.sample(config.sample_size, seed=config.sample_seed)
+            matches = count_exact_matches(grouped, synthetic)
+            if binner is not None:
+                settings["numeric_columns"] = list(config.numeric_columns)
+                settings["bin_count"] = config.bin_count
+                write_json(run / "binning.json", binner.to_state())
+                grouped.to_csv(run / "grouped.csv", index=False)
+                restored_binner = EqualWidthBinner.from_state(
+                    json.loads((run / "binning.json").read_text(encoding="utf-8"))
+                )
+                reopened_grouped = load_csv(
+                    run / "grouped.csv", ",", tuple(grouped.columns), {}
+                ).frame
+                if not restored_binner.transform(confirmed.data).equals(
+                    reopened_grouped
+                ):
+                    raise ValueError("Grouped data replay verification failed")
+            write_json(run / "settings.json", settings)
+            write_json(run / "model.json", model.to_state())
+            confirmed.data.to_csv(run / "analysis.csv", index=False)
+            synthetic.to_csv(run / "synthetic.csv", index=False)
+            restored = ChowLiuModel.from_state(
+                json.loads((run / "model.json").read_text(encoding="utf-8"))
+            )
+            if not restored.sample(config.sample_size, seed=config.sample_seed).equals(
+                synthetic
+            ):
+                raise ValueError("Model replay verification failed")
+            reopened = load_csv(
+                run / "synthetic.csv", ",", tuple(synthetic.columns), {}
             ).frame
-            if not restored_binner.transform(confirmed.data).equals(reopened_grouped):
-                raise ValueError("Grouped data replay verification failed")
-        write_json(run / "settings.json", settings)
+            if not reopened.equals(synthetic):
+                raise ValueError("Synthetic data reload verification failed")
+            manifest["report"] = save_report(
+                run, confirmed.data, grouped, synthetic, model, binner
+            )
+            result = ExperimentResult(
+                run, confirmed.data, synthetic, model, matches, grouped, binner
+            )
         write_json(run / "schema.json", [asdict(column) for column in columns])
-        write_json(run / "model.json", model.to_state())
-        metrics: dict[str, object] = asdict(matches)
-        if binner is not None:
+        metrics: dict[str, object] = asdict(result.matches)
+        if result.binner is not None:
             metrics["comparison_basis"] = "grouped categories"
+        elif config.model == "vae":
+            metrics["comparison_basis"] = "original units"
         write_json(run / "metrics.json", metrics)
-        confirmed.data.to_csv(run / "analysis.csv", index=False)
-        synthetic.to_csv(run / "synthetic.csv", index=False)
-        restored = ChowLiuModel.from_state(
-            json.loads((run / "model.json").read_text(encoding="utf-8"))
-        )
-        if not restored.sample(config.sample_size, seed=config.sample_seed).equals(
-            synthetic
-        ):
-            raise ValueError("Model replay verification failed")
-        reopened = load_csv(
-            run / "synthetic.csv", ",", tuple(synthetic.columns), {}
-        ).frame
-        if not reopened.equals(synthetic):
-            raise ValueError("Synthetic data reload verification failed")
         analysis = load_csv(
-            run / "analysis.csv", ",", tuple(confirmed.data.columns), {}
+            run / "analysis.csv", ",", tuple(result.source_data.columns), {}
         ).frame
         if config.numeric_columns:
             analysis = convert_numeric_columns(analysis, config.numeric_columns, {})
-        if not analysis.equals(confirmed.data):
+        if not analysis.equals(result.source_data):
             raise ValueError("Analysis data reload verification failed")
         for name in ("settings.json", "schema.json", "metrics.json"):
             json.loads((run / name).read_text(encoding="utf-8"))
@@ -356,9 +408,6 @@ def run_experiment(
             != settings["source_sha256"]
         ):
             raise ValueError("Source snapshot verification failed")
-        manifest["report"] = save_report(
-            run, confirmed.data, grouped, synthetic, model, binner
-        )
         logger.info("Local experiment artifacts verified")
         if not (run / "logs" / "cbs_synth.log").read_text(encoding="utf-8"):
             raise ValueError("Experiment log verification failed")
@@ -369,9 +418,7 @@ def run_experiment(
         write_json(run / "manifest.json", manifest)
         if json.loads((run / "manifest.json").read_text(encoding="utf-8")) != manifest:
             raise ValueError("Experiment manifest verification failed")
-        return ExperimentResult(
-            run, confirmed.data, synthetic, model, matches, grouped, binner
-        )
+        return result
     except Exception:  # noqa: BLE001 - record every failed run without leaking values.
         if logger is not None:
             logger.error("Local experiment failed")
