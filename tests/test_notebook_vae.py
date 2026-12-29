@@ -51,6 +51,18 @@ def test_vae_notebook_runs_and_replays_in_original_units(tmp_path: Path) -> None
         "assert result.synthetic_data.shape == (5, 2)\n"
         "assert list(result.synthetic_data.columns) == ['score', 'grade']\n"
         "assert len(result.history) == 2\n"
+        "from cbs_synth.research_metrics import continuous_summary, pearson_matrix\n"
+        "from pandas.testing import assert_frame_equal\n"
+        "assert_frame_equal(source_moments, continuous_summary(result.source_data))\n"
+        "assert_frame_equal(synthetic_moments, continuous_summary(result.synthetic_data))\n"
+        "assert_frame_equal(source_pearson, pearson_matrix(result.source_data))\n"
+        "assert_frame_equal(synthetic_pearson, pearson_matrix(result.synthetic_data))\n"
+        "assert_frame_equal(pearson_delta, synthetic_pearson - source_pearson)\n"
+        "assert abs(source_moments.loc['score', 'mean'] - 3.0) < 1e-12\n"
+        "assert abs(source_moments.loc['score', 'variance'] - 5.0) < 1e-12\n"
+        "assert abs(source_moments.loc['grade', 'mean'] - 16.0) < 1e-12\n"
+        "assert abs(source_moments.loc['grade', 'variance'] - 20.0) < 1e-12\n"
+        "assert abs(source_pearson.loc['score', 'grade'] - 1.0) < 1e-12\n"
         "model_check, scaler_check, history_check = load_vae(result.run_directory / 'model.npz', columns=SELECTED_COLUMNS)\n"
         "assert model_check.latent_dim == 3 and model_check.sigma == 0.35\n"
         "assert len(history_check) == 2\n"
@@ -70,7 +82,7 @@ def test_vae_notebook_runs_and_replays_in_original_units(tmp_path: Path) -> None
     assert manifest["status"] == "complete" and manifest["model"] == "vae"
     assert (run / "model.npz").is_file() and (run / "synthetic.csv").is_file()
     assert not list((tmp_path / "experiments").glob("*/*/chow_liu"))
-    for cell_id in ("vae-results", "saved-run-replay"):
+    for cell_id in ("vae-results", "vae-diagnostics", "saved-run-replay"):
         cells = [cell for cell in notebook.cells if cell.get("id") == cell_id]
         assert len(cells) == 1 and cells[0].get("outputs")
     replay_cells = [
