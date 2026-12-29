@@ -11,9 +11,11 @@ from cbs_synth.models.chow_liu import discrete_mutual_information
 from cbs_synth.preprocessing import EqualWidthBinner
 from cbs_synth.research_metrics import (
     aligned_frequencies,
+    continuous_summary,
     jensen_shannon,
     kl_divergence,
     missing_source_mass,
+    pearson_matrix,
 )
 from cbs_synth.visualization import (
     plot_chow_liu_tree,
@@ -262,6 +264,49 @@ def descriptive_tables(
             ]
         )
     return tables
+
+
+def save_continuous_report(
+    run: Path, source: pd.DataFrame, synthetic: pd.DataFrame
+) -> list[str]:
+    """Save verified descriptive tables for a fresh internal VAE run.
+
+    The two frames share ordered features in source units, with unpaired
+    rows. Summaries use empirical moments (ddof=0) and linear percentiles.
+    Pearson differences are synthetic minus source. Undefined values use
+    JSON null. Return report filenames for the manifest. Propagate numeric,
+    exclusive creation and verification errors so the run cannot complete.
+    """
+    folder = run / "report"
+    folder.mkdir()
+    summaries = pd.concat(
+        {
+            "source": continuous_summary(source),
+            "synthetic": continuous_summary(synthetic),
+        },
+        names=["dataset", "feature"],
+    ).reset_index()
+    summaries["ddof"] = 0
+    save_report_table(folder / "continuous_summary.json", summaries)
+
+    original = pearson_matrix(source)
+    generated = pearson_matrix(synthetic)
+    differences = generated - original
+    correlations = pd.DataFrame(
+        [
+            {
+                "feature_left": left,
+                "feature_right": right,
+                "source": original.at[left, right],
+                "synthetic": generated.at[left, right],
+                "delta": differences.at[left, right],
+            }
+            for left in source.columns
+            for right in source.columns
+        ]
+    )
+    save_report_table(folder / "pearson.json", correlations)
+    return ["continuous_summary.json", "pearson.json"]
 
 
 def save_report(

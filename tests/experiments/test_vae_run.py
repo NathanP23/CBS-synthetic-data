@@ -53,6 +53,34 @@ def test_vae_experiment_saves_and_replays(
     run = result.run_directory
     manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["status"] == "complete"
+    assert manifest["report"] == ["continuous_summary.json", "pearson.json"]
+    assert "report" not in manifest.get("unavailable", {})
+    report = run / "report"
+    summary = json.loads(
+        (report / "continuous_summary.json").read_text(encoding="utf-8")
+    )
+    assert [(row["dataset"], row["feature"]) for row in summary] == [
+        ("source", "a"),
+        ("source", "b"),
+        ("synthetic", "a"),
+        ("synthetic", "b"),
+    ]
+    assert all(row["ddof"] == 0 for row in summary)
+    assert summary[0]["count"] == 4 and summary[0]["mean"] == pytest.approx(3.0)
+    assert summary[0]["variance"] == pytest.approx(5.0)
+    assert summary[1]["mean"] == pytest.approx(16.0) and summary[1][
+        "variance"
+    ] == pytest.approx(20.0)
+    pearson = json.loads((report / "pearson.json").read_text(encoding="utf-8"))
+    assert [(row["feature_left"], row["feature_right"]) for row in pearson] == [
+        ("a", "a"),
+        ("a", "b"),
+        ("b", "a"),
+        ("b", "b"),
+    ]
+    assert pearson[1]["source"] == pytest.approx(1.0)
+    for row in pearson:
+        assert row["delta"] == pytest.approx(row["synthetic"] - row["source"])
     assert {
         "model.npz",
         "settings.json",
@@ -318,3 +346,49 @@ def test_direct_vae_run_preserves_existing_settings(
         )
     assert marker.read_text(encoding="utf-8") == "preserve me"
     assert {path.name for path in run.iterdir()} == {marker_name}
+
+
+def test_vae_singleton_report_uses_null_for_undefined_statistics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Serialize undefined single-draw shape and correlation values as JSON null."""
+    monkeypatch.setattr(
+        "cbs_synth.experiment.project_directory", partial(Path, tmp_path)
+    )
+    config, schema = numeric_fixture(tmp_path)
+    result = run_experiment(replace(config, sample_size=1), schema, {})
+    report = result.run_directory / "report"
+    summary = json.loads(
+        (report / "continuous_summary.json").read_text(encoding="utf-8")
+    )
+    synthetic = next(row for row in summary if row["dataset"] == "synthetic")
+    assert synthetic["count"] == 1
+    assert synthetic["skewness"] is None and synthetic["excess_kurtosis"] is None
+    correlations = json.loads((report / "pearson.json").read_text(encoding="utf-8"))
+    assert correlations[0]["synthetic"] is None and correlations[0]["delta"] is None
+
+
+def test_vae_report_failure_records_failed_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Report an interrupted table save as failed without leaking its raw error."""
+    monkeypatch.setattr(
+        "cbs_synth.experiment.project_directory", partial(Path, tmp_path)
+    )
+    config, schema = numeric_fixture(tmp_path)
+    with (
+        patch(
+            "cbs_synth.experiment.save_continuous_report",
+            side_effect=OSError("private report"),
+        ),
+        pytest.raises(ExperimentFailure) as error,
+    ):
+        run_experiment(config, schema, {})
+    run = error.value.run_directory
+    assert error.value.status_saved
+    assert (
+        json.loads((run / "manifest.json").read_text(encoding="utf-8"))["status"]
+        == "failed"
+    )
+    journal = (tmp_path / "FAILED_EXPERIMENTS.md").read_text(encoding="utf-8")
+    assert str(run.relative_to(tmp_path)) in journal and "private report" not in journal

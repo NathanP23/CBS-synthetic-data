@@ -111,9 +111,8 @@ def fit_vae_run(
         torch_threads=torch.get_num_threads(),
         deterministic_algorithms=torch.are_deterministic_algorithms_enabled(),
         unavailable={
-            "evaluation_seed": "deterministic exact matching",
+            "evaluation_seed": "deterministic empirical diagnostics",
             "holdout": "training rows only",
-            "report": "discrete report not applicable to continuous samples",
         },
     )
     settings.update(

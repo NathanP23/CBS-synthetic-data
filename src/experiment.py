@@ -20,7 +20,7 @@ from cbs_synth.data import (
 )
 from cbs_synth.evaluation import ExactMatchCount, count_exact_matches
 from cbs_synth.experiments.preprocessing import prepare_experiment_features
-from cbs_synth.experiments.reports import save_report
+from cbs_synth.experiments.reports import save_continuous_report, save_report
 from cbs_synth.logging_setup import configure_logging
 from cbs_synth.preprocessing import EqualWidthBinner
 
@@ -338,6 +338,9 @@ def run_experiment(
                 run, config, selected, columns, selected_missing, settings, manifest
             )
             result.source_data.to_csv(run / "analysis.csv", index=False)
+            manifest["report"] = save_continuous_report(
+                run, result.source_data, result.synthetic_data
+            )
         else:
             confirmed, model_input, binner = prepare_experiment_features(
                 selected,
