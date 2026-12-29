@@ -2,6 +2,7 @@
 
 from .distributions import plot_distribution_comparison
 from .heatmaps import plot_joint_difference, plot_mutual_information
+from .training import plot_vae_training
 from .trees import plot_chow_liu_tree
 
 __all__ = [
@@ -9,4 +10,5 @@ __all__ = [
     "plot_distribution_comparison",
     "plot_joint_difference",
     "plot_mutual_information",
+    "plot_vae_training",
 ]

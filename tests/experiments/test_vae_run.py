@@ -6,6 +6,7 @@ from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
+import matplotlib.image as mpimg
 import pandas as pd
 import pytest
 from cbs_synth.data import ColumnSchema
@@ -53,9 +54,14 @@ def test_vae_experiment_saves_and_replays(
     run = result.run_directory
     manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["status"] == "complete"
-    assert manifest["report"] == ["continuous_summary.json", "pearson.json"]
+    assert manifest["report"] == [
+        "continuous_summary.json",
+        "pearson.json",
+        "training.png",
+    ]
     assert "report" not in manifest.get("unavailable", {})
     report = run / "report"
+    assert mpimg.imread(report / "training.png").size > 0
     summary = json.loads(
         (report / "continuous_summary.json").read_text(encoding="utf-8")
     )
@@ -368,17 +374,18 @@ def test_vae_singleton_report_uses_null_for_undefined_statistics(
     assert correlations[0]["synthetic"] is None and correlations[0]["delta"] is None
 
 
+@pytest.mark.parametrize("writer", ["save_continuous_report", "save_report_figure"])
 def test_vae_report_failure_records_failed_status(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writer: str
 ) -> None:
-    """Report an interrupted table save as failed without leaking its raw error."""
+    """Report an interrupted table or figure save as failed without leaking its raw error."""
     monkeypatch.setattr(
         "cbs_synth.experiment.project_directory", partial(Path, tmp_path)
     )
     config, schema = numeric_fixture(tmp_path)
     with (
         patch(
-            "cbs_synth.experiment.save_continuous_report",
+            f"cbs_synth.experiment.{writer}",
             side_effect=OSError("private report"),
         ),
         pytest.raises(ExperimentFailure) as error,
