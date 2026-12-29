@@ -78,6 +78,19 @@ def test_vae_notebook_runs_and_replays_in_original_units(tmp_path: Path) -> None
     manifests = list((tmp_path / "experiments").glob("*/*/vae/manifest.json"))
     assert len(manifests) == 1
     run = manifests[0].parent
+    fit_cells = [
+        cell
+        for cell in notebook.cells
+        if cell.cell_type == "code" and "result = run_experiment(" in cell.source
+    ]
+    assert len(fit_cells) == 1
+    rendered = [
+        output.get("data", {}).get("text/plain", "")
+        for output in fit_cells[0].get("outputs", [])
+    ]
+    destination_position = rendered.index(repr(tmp_path / "experiments"))
+    run_position = rendered.index(repr(run))
+    assert destination_position < run_position
     manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
     assert manifest["status"] == "complete" and manifest["model"] == "vae"
     assert (run / "model.npz").is_file() and (run / "synthetic.csv").is_file()
@@ -125,3 +138,21 @@ def test_vae_notebook_runs_and_replays_in_original_units(tmp_path: Path) -> None
         for cell in unchanged.cells
         if cell.cell_type == "code"
     )
+
+
+def test_fit_cell_displays_output_locations_before_and_after_run() -> None:
+    """Show experiment root before fitting and the reserved run path afterwards."""
+    root = Path(__file__).resolve().parent.parent
+    notebook = nbformat.read(root / "notebooks" / "experiment.ipynb", as_version=4)
+    cells = [
+        cell
+        for cell in notebook.cells
+        if cell.cell_type == "code" and "result = run_experiment(" in cell.source
+    ]
+    assert len(cells) == 1
+    source = cells[0].source
+    before = 'display("Experiment destination", WORKSPACE / "experiments")'
+    call = "result = run_experiment("
+    after = "display(result.run_directory)"
+    assert before in source and after in source
+    assert source.index(before) < source.index(call) < source.index(after)
