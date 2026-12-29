@@ -19,6 +19,7 @@ from cbs_synth.research_metrics import (
 )
 from cbs_synth.visualization import (
     plot_chow_liu_tree,
+    plot_continuous_distribution,
     plot_distribution_comparison,
     plot_joint_difference,
     plot_mutual_information,
@@ -269,7 +270,7 @@ def descriptive_tables(
 def save_continuous_report(
     run: Path, source: pd.DataFrame, synthetic: pd.DataFrame
 ) -> list[str]:
-    """Save verified descriptive tables for a fresh internal VAE run.
+    """Save verified descriptive tables and empirical CDFs for a fresh VAE run.
 
     The two frames share ordered features in source units, with unpaired
     rows. Summaries use empirical moments (ddof=0) and linear percentiles.
@@ -306,7 +307,15 @@ def save_continuous_report(
         ]
     )
     save_report_table(folder / "pearson.json", correlations)
-    return ["continuous_summary.json", "pearson.json"]
+    files = ["continuous_summary.json", "pearson.json"]
+    for index, (name, values) in enumerate(source.items()):
+        filename = f"distribution_{index}.png"
+        figure = plot_continuous_distribution(
+            values, cast(pd.Series, synthetic[name]), column_label=str(name)
+        )
+        save_report_figure(folder / filename, figure)
+        files.append(filename)
+    return files
 
 
 def save_report(

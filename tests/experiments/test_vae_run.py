@@ -57,11 +57,14 @@ def test_vae_experiment_saves_and_replays(
     assert manifest["report"] == [
         "continuous_summary.json",
         "pearson.json",
+        "distribution_0.png",
+        "distribution_1.png",
         "training.png",
     ]
     assert "report" not in manifest.get("unavailable", {})
     report = run / "report"
-    assert mpimg.imread(report / "training.png").size > 0
+    for name in ("distribution_0.png", "distribution_1.png", "training.png"):
+        assert mpimg.imread(report / name).size > 0
     summary = json.loads(
         (report / "continuous_summary.json").read_text(encoding="utf-8")
     )

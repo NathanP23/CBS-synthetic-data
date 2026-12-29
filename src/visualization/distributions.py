@@ -1,10 +1,12 @@
-"""Editable plots comparing empirical categorical distributions."""
+"""Editable plots comparing empirical distributions."""
 
 from collections import Counter
 
+import numpy as np
 import pandas as pd
 from cbs_synth.data import validate_dataframe
 from cbs_synth.evaluation import record_key
+from cbs_synth.preprocessing.binning import numeric_values
 from matplotlib.figure import Figure
 
 
@@ -52,4 +54,41 @@ def plot_distribution_comparison(
     axes.set_ylabel("Proportion of rows")
     axes.set_title(f"Distribution of {column_label}", parse_math=False)
     axes.legend()
+    return figure
+
+
+def plot_continuous_distribution(
+    real: pd.Series, synthetic: pd.Series, *, column_label: str
+) -> Figure:
+    """Compare complete numeric features in their original units without I/O.
+
+    Return an editable empirical CDF plot. Each right-continuous step gives
+    the fraction of that sample at or below x, including ties. Use the union
+    of observations to show both curves over the same domain. Raise ValueError
+    for empty, missing, nonfinite or lossy integer input and TypeError for
+    non-real dtypes. Neither series is modified.
+    """
+    if real.empty or synthetic.empty:
+        raise ValueError("Both samples must be nonempty")
+    source = np.sort(numeric_values(real))
+    generated = np.sort(numeric_values(synthetic))
+    support = np.union1d(source, generated)
+    # Include the left limit to show the first jump, even for a point mass.
+    x = np.insert(support, 0, support[0])
+    figure = Figure(figsize=(8, 4.5), layout="constrained")
+    axes = figure.subplots()
+    for sample, label, style in (
+        (source, "Source", "-"),
+        (generated, "Synthetic", "--"),
+    ):
+        fractions = np.searchsorted(sample, support, side="right") / len(sample)
+        axes.step(
+            x, np.insert(fractions, 0, 0.0), where="post", label=label, linestyle=style
+        )
+    axes.set_title("Empirical cumulative distributions")
+    axes.set_xlabel(column_label, parse_math=False)
+    axes.set_ylabel("Fraction at or below value")
+    axes.set_ylim(0, 1)
+    axes.grid(axis="y", alpha=0.25)
+    axes.legend(loc="lower right")
     return figure
